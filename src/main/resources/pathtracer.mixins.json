@@ -1,0 +1,30 @@
+{
+	"required": true,
+	"package": "dev.pathtracer.mc.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"ChunkSectionsToRenderMixin",
+		"FrontendGpuDeviceAccessor",
+		"GameRendererMixin",
+		"HudMixin",
+		"LevelRendererMixin",
+		"OptionsScreenMixin",
+		"RenderTypeFeatureRendererMixin",
+		"LevelExtractorMixin",
+		"QuadParticleFeatureRendererMixin",
+		"RenderSetupAccessor",
+		"RenderTypeAccessor",
+		"ScreenEffectRendererMixin",
+		"SkyRendererMixin",
+		"TextureBindingAccessor",
+		"TextureAtlasMixin",
+		"VideoSettingsScreenMixin",
+		"VulkanCommandEncoderAccessor",
+		"VulkanGpuSurfaceMixin",
+		"VulkanInstanceMixin",
+		"VulkanFeatureSetsMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

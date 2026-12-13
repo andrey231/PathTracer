@@ -1,0 +1,1504 @@
+#version 460
+
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform accelerationStructureEXT pt_scene;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D pt_output;
+layout(set = 0, binding = 2) uniform sampler2D pt_atlas_albedo;
+layout(set = 0, binding = 3) uniform sampler2D pt_atlas_normal;
+layout(set = 0, binding = 4) uniform sampler2D pt_atlas_specular;
+layout(set = 0, binding = 6) uniform sampler2D pt_clouds;
+layout(set = 0, binding = 7) uniform sampler2D pt_textures[];
+
+layout(set = 0, binding = 8) uniform sampler3D pt_aces_lut;
+layout(set = 0, binding = 9, rgba16f) uniform writeonly image2D pt_precise_output;
+layout(set = 0, binding = 11, rgba16f) uniform writeonly image2D rrColor;
+layout(set = 0, binding = 12, rgba16f) uniform writeonly image2D rrDiffuse;
+layout(set = 0, binding = 13, rgba16f) uniform writeonly image2D rrSpecular;
+layout(set = 0, binding = 14, rgba16f) uniform writeonly image2D rrNormals;
+layout(set = 0, binding = 15, r32f) uniform writeonly image2D rrDepth;
+layout(set = 0, binding = 16, rgba16f) uniform writeonly image2D rrMotion;
+layout(set = 0, binding = 17, r32f) uniform writeonly image2D rrSpecularDistance;
+layout(set = 0, binding = 18, rgba16f) uniform readonly image2D rrOutput;
+layout(set = 0, binding = 10) uniform sampler3D pt_hdr_lut;
+vec3 pt_hdrInput;
+bool pt_indirectSky = false;
+layout(constant_id = 0) const int tracePass = 0;
+
+vec3 pt_lut_coord(vec3 hdr, vec3 size) {
+	vec3 shaper = log2(vec3(1.0) + clamp(hdr, 0.0, 1024.0) * 64.0) / log2(65537.0);
+	return (shaper * (size - 1.0) + 0.5) / size;
+}
+
+vec3 pt_aces2_srgb(vec3 hdr) {
+	pt_hdrInput = hdr;
+	return textureLod(pt_aces_lut, pt_lut_coord(hdr, vec3(textureSize(pt_aces_lut, 0))), 0.0).rgb;
+}
+
+#include "pt/api.glsl"
+#include "pt/labpbr.glsl"
+
+#include "pack/material"
+#include "pack/brdf"
+vec4 pt_celestial_sprite(vec3 direction, vec3 axis, float width, vec4 rect) {
+	if (pt.renderOptions.x == 0u) return vec4(0);
+	float facing = dot(direction, axis);
+	if (facing <= 0.0) return vec4(0);
+	vec3 right = vec3(0, 0, 1);
+	vec3 down = cross(right, axis);
+	vec2 uv = vec2(dot(direction, right), dot(direction, down)) / (width * facing) + 0.5;
+	if (any(lessThan(uv, vec2(0))) || any(greaterThan(uv, vec2(1)))) return vec4(0);
+	return textureLod(pt_textures[nonuniformEXT((pt.renderOptions.x - 1u) * 3u)], mix(rect.xy, rect.zw, uv), 0.0);
+}
+
+vec4 pt_sun_sprite(vec3 direction) {
+	return pt_celestial_sprite(direction, normalize(pt.sunDir.xyz), 0.6, pt.sunUv);
+}
+
+vec4 pt_moon_sprite(vec3 direction) {
+	return pt_celestial_sprite(direction, normalize(pt.moonDir.xyz), 0.4, pt.moonUv);
+}
+
+layout(buffer_reference, std430) readonly buffer StarBins { uint words[]; };
+
+vec3 starVector(StarBins bins, uint index) {
+	return uintBitsToFloat(uvec3(bins.words[index], bins.words[index + 1u], bins.words[index + 2u]));
+}
+
+float pt_stars(vec3 direction) {
+	if (pt.params.w <= 0.0 || pt.starsAddr == uint64_t(0)) return 0.0;
+	float c = cos(pt.starAngle), s = sin(pt.starAngle);
+	vec3 v = vec3(direction.z, direction.y, -direction.x);
+	vec3 d = vec3(v.x, c * v.y + s * v.z, -s * v.y + c * v.z);
+	float longitude = abs(d.x) + abs(d.z) > 0.0 ? atan(d.z, d.x) : 0.0;
+	uint column = uint((longitude / 6.283185307 + 0.5) * 128.0) % 128u;
+	uint row = min(uint((asin(clamp(d.y, -1.0, 1.0)) / 3.141592654 + 0.5) * 64.0), 63u);
+	StarBins bins = StarBins(pt.starsAddr);
+	uint header = (row * 128u + column) * 2u;
+	uint offset = bins.words[header], count = bins.words[header + 1u];
+	for (uint i = 0u; i < count; ++i, offset += 9u) {
+		vec3 origin = starVector(bins, offset);
+		vec3 u = starVector(bins, offset + 3u), w = starVector(bins, offset + 6u);
+		vec3 n = cross(u, w);
+		float denom = dot(n, d);
+		if (abs(denom) < 1e-6) continue;
+		float t = dot(n, origin) / denom;
+		if (t <= 0.0) continue;
+		vec3 p = d * t - origin;
+		vec2 uv = vec2(dot(p, u) / dot(u, u), dot(p, w) / dot(w, w));
+		if (all(greaterThanEqual(uv, vec2(0))) && all(lessThanEqual(uv, vec2(1)))) return pt.params.w;
+	}
+	return 0.0;
+}
+
+#include "pack/sky"
+#include "pack/lights"
+#include "pack/tonemap"
+
+#ifndef PT_SKY_LIGHT_PERCENT
+#define PT_SKY_LIGHT_PERCENT 200
+#endif
+#ifndef PT_TONE_MAPPING
+#define PT_TONE_MAPPING true
+#endif
+
+const float ptSkyLightScale = 0.01 * float(PT_SKY_LIGHT_PERCENT);
+const bool ptToneMapping = bool(PT_TONE_MAPPING);
+
+#ifndef PT_MAX_LIGHTS_PER_PIXEL
+#define PT_MAX_LIGHTS_PER_PIXEL 64
+#endif
+#define PT_ALPHA_CUTOFF 0.1
+#define MASK_SCENE 0x03
+#define MASK_SHADOW 0x0B
+#define MASK_OVERLAY 0x04
+#define MATERIAL_GLASS (1u << 20)
+#define MATERIAL_WATER (1u << 21)
+#define MATERIAL_PARTICLE (1u << 7)
+#define MATERIAL_BUBBLE (1u << 25)
+#define MATERIAL_SUSPENDED_PARTICLE (1u << 30)
+#define MATERIAL_TINTED_GLASS (1u << 22)
+#define MATERIAL_STAINED_GLASS (1u << 23)
+#define MATERIAL_NETHER_PORTAL (1u << 31)
+#define OVERLAY_EPS 0.02
+
+struct SectionEntry { uint64_t addr; uint quadCount; uint cutoutBase; uint transBase; uint packedUV; };
+layout(buffer_reference, scalar) readonly buffer SectionTable { SectionEntry e[]; };
+layout(buffer_reference, scalar) readonly buffer Positions { vec3 p[]; };
+layout(buffer_reference, scalar) readonly buffer UVs { vec2 uv[]; };
+layout(buffer_reference, scalar) readonly buffer PackedUVs { uint uv[]; };
+layout(buffer_reference, scalar) readonly buffer QuadInfos { uvec2 q[]; };
+struct PtLight { vec3 pos; float level; vec3 color; float pad; };
+layout(buffer_reference, scalar) readonly buffer Lights { PtLight l[]; };
+layout(buffer_reference, scalar) readonly buffer Cells { uvec4 c[]; };
+layout(buffer_reference, scalar) readonly buffer Indices { uint i[]; };
+
+SectionEntry section(int entry) { return SectionTable(pt.sectionsAddr).e[entry]; }
+
+uint quadIndex(SectionEntry e, int geom, int prim) {
+	uint base = geom == 0 ? 0u : (geom == 1 ? e.cutoutBase : e.transBase);
+	return base + uint(prim >> 1);
+}
+
+ivec3 triCorners(int prim) { return (prim & 1) == 0 ? ivec3(0, 1, 2) : ivec3(0, 2, 3); }
+
+vec2 readUV(SectionEntry e, uint vertex) {
+	uint64_t address = e.addr + uint64_t(e.quadCount) * 48ul;
+	if (e.packedUV != 0u) return unpackUnorm2x16(PackedUVs(address).uv[vertex]);
+	return UVs(address).uv[vertex];
+}
+QuadInfos infoBuffer(SectionEntry e) {
+	uint64_t stride = e.packedUV != 0u ? 64ul : 80ul;
+	return QuadInfos(e.addr + uint64_t(e.quadCount) * stride);
+}
+
+vec2 hitUV(SectionEntry e, uint q, int prim, vec2 bary) {
+	ivec3 c = triCorners(prim);
+	return readUV(e, q * 4 + c.x) * (1.0 - bary.x - bary.y)
+		+ readUV(e, q * 4 + c.y) * bary.x + readUV(e, q * 4 + c.z) * bary.y;
+}
+
+uint texId(uvec2 info) { return (info.y >> 8) & 0xFFFu; }
+int layerOf(uvec2 info) { return int((info.y >> 4) & 3u); }
+
+float primaryPixelAngle = 0.0;
+float shadowPixelFootprint = 0.0;
+
+float terrainLod(SectionEntry e, uint quad, int prim, vec3 direction, float footprint, vec3 edge1, vec3 edge2) {
+	if (footprint < 0.025 || e.packedUV == 0u) return 0.0;
+	int levels = textureQueryLevels(pt_atlas_albedo);
+	if (levels <= 1) return 0.0;
+	ivec3 corners = triCorners(prim);
+	vec2 uv0 = readUV(e, quad * 4 + corners.x);
+	vec2 uv1 = readUV(e, quad * 4 + corners.y);
+	vec2 uv2 = readUV(e, quad * 4 + corners.z);
+	vec2 size = vec2(textureSize(pt_atlas_albedo, 0));
+	float density = max(length((uv1 - uv0) * size) / max(length(edge1), 0.001),
+		length((uv2 - uv0) * size) / max(length(edge2), 0.001));
+	vec3 normal = normalize(cross(edge1, edge2));
+	float incidence = max(abs(dot(normal, direction)), 0.18);
+	return clamp(log2(max(footprint * density * inversesqrt(incidence), 1.0)), 0.0, float(levels - 1));
+}
+
+vec4 sampleAlbedo(uint tex, vec2 uv, float lod) {
+	if (tex == 0u) return textureLod(pt_atlas_albedo, uv, lod);
+	return textureLod(pt_textures[nonuniformEXT((tex - 1u) * 3u)], uv, 0.0);
+}
+
+float candidateAlpha(rayQueryEXT rq, float shadowFootprint, out uvec2 info, out float lod) {
+	SectionEntry e = section(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+	int geom = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+	int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+	uint q = quadIndex(e, geom, prim);
+	info = infoBuffer(e).q[q];
+	vec2 uv = hitUV(e, q, prim, rayQueryGetIntersectionBarycentricsEXT(rq, false));
+	uint tex = texId(info);
+	lod = 0.0;
+	float footprint = max(shadowFootprint, primaryPixelAngle * rayQueryGetIntersectionTEXT(rq, false));
+	if (tex == 0u && footprint >= 0.025 && (info.y & MATERIAL_GLASS) == 0u) {
+		Positions positions = Positions(e.addr);
+		ivec3 corners = triCorners(prim);
+		vec3 p = positions.p[q * 4 + corners.x];
+		lod = terrainLod(e, q, prim, rayQueryGetWorldRayDirectionEXT(rq), footprint,
+			positions.p[q * 4 + corners.y] - p, positions.p[q * 4 + corners.z] - p);
+	}
+	float a = sampleAlbedo(tex, uv, lod).a;
+
+	return tex == 0u ? a : a * (float(info.x >> 24) / 255.0);
+}
+
+struct Hit { int entry; int geom; int prim; vec2 bary; float t; };
+
+bool tracePrimary(vec3 o, vec3 d, bool skipGlass, out Hit h) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, pt_scene, gl_RayFlagsNoneEXT, MASK_SCENE, o, 0.0, d, 8192.0);
+	while (rayQueryProceedEXT(rq)) {
+		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+			uvec2 info;
+			float lod;
+			float alpha = candidateAlpha(rq, 0.0, info, lod);
+			bool glass = (info.y & MATERIAL_GLASS) != 0u;
+			if (glass ? !skipGlass : alpha > mix(PT_ALPHA_CUTOFF, 0.38, clamp(lod * 0.5, 0.0, 1.0))) rayQueryConfirmIntersectionEXT(rq);
+		}
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+	h.entry = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+	h.geom = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+	h.prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+	h.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+	h.t = rayQueryGetIntersectionTEXT(rq, true);
+	return true;
+}
+
+uvec2 hitInfo(Hit hit) {
+	SectionEntry e = section(hit.entry);
+	return infoBuffer(e).q[quadIndex(e, hit.geom, hit.prim)];
+}
+
+bool traceSceneGeometry(vec3 origin, vec3 direction, out Hit backdrop, out Hit glass) {
+	glass.t = 0.0;
+	if (!tracePrimary(origin, direction, false, backdrop)) return false;
+	if ((hitInfo(backdrop).y & MATERIAL_GLASS) == 0u) return true;
+	glass = backdrop;
+	return tracePrimary(origin, direction, true, backdrop);
+}
+
+vec3 glassFilter(uvec2 info, float alpha, bool shadow) {
+	vec3 transmission = vec3(0.98);
+	if ((info.y & MATERIAL_STAINED_GLASS) != 0u) {
+		vec3 dye = vec3((info.x >> 16) & 255u, (info.x >> 8) & 255u, info.x & 255u) / 255.0;
+		transmission = mix(vec3(0.98), pt_srgb_to_linear(dye), 0.78);
+	}
+	if ((info.y & MATERIAL_TINTED_GLASS) != 0u) transmission = vec3(shadow ? 0.0 : 0.18);
+
+	return sqrt(transmission) * mix(1.0, 0.50, clamp(alpha, 0.0, 1.0));
+}
+
+vec3 glassAlongRay(vec3 origin, vec3 direction, float farDistance) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, pt_scene, gl_RayFlagsNoOpaqueEXT, MASK_SCENE, origin, 0.0, direction, farDistance);
+	vec3 transmission = vec3(1);
+	while (rayQueryProceedEXT(rq)) {
+		uvec2 info;
+		float lod;
+		float alpha = candidateAlpha(rq, 0.0, info, lod);
+		if ((info.y & MATERIAL_GLASS) != 0u) transmission *= glassFilter(info, alpha, false);
+	}
+	return transmission;
+}
+
+bool traceOverlay(vec3 o, vec3 d, float tMax, out Hit h, out float alpha) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, pt_scene, gl_RayFlagsNoOpaqueEXT, MASK_OVERLAY, o, 0.0, d, tMax);
+	float bestT = tMax;
+	alpha = 0.0;
+	while (rayQueryProceedEXT(rq)) {
+		float t = rayQueryGetIntersectionTEXT(rq, false);
+		if (t >= bestT) continue;
+		uvec2 info;
+		float lod;
+		float a = candidateAlpha(rq, 0.0, info, lod);
+		if ((info.y & (1u << 24)) != 0u || a <= 0.02) continue;
+		bestT = t;
+		alpha = a;
+		rayQueryConfirmIntersectionEXT(rq);
+	}
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return false;
+	h.entry = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+	h.geom = rayQueryGetIntersectionGeometryIndexEXT(rq, true);
+	h.prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+	h.bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+	h.t = rayQueryGetIntersectionTEXT(rq, true);
+	return true;
+}
+
+vec4 traceWeather(vec3 o, vec3 d, float limit) {
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, pt_scene, gl_RayFlagsNoOpaqueEXT, MASK_OVERLAY, o, 0.0, d, limit);
+	float transmission = 1.0, weights = 0.0;
+	vec3 weighted = vec3(0);
+	while (rayQueryProceedEXT(rq)) {
+		SectionEntry e = section(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+		int geom = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
+		int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+		uint q = quadIndex(e, geom, prim);
+		uvec2 info = infoBuffer(e).q[q];
+		if ((info.y & (1u << 24)) == 0u) continue;
+		vec2 uv = fract(hitUV(e, q, prim, rayQueryGetIntersectionBarycentricsEXT(rq, false)));
+		vec4 texel = sampleAlbedo(texId(info), uv, 0.0);
+		float alpha = texel.a * float(info.x >> 24) / 255.0;
+		if (alpha < 0.01) continue;
+		float sky = float((info.y >> 4) & 15u) / 15.0;
+		float block = float(info.y & 15u) / 15.0;
+		float day = smoothstep(-0.15, 0.34, pt.sunDir.y);
+		vec3 light = vec3(0.65, 0.77, 1.0) * (0.10 + 0.72 * day) * sky + vec3(0.95, 0.72, 0.45) * block;
+		float t = rayQueryGetIntersectionTEXT(rq, false);
+		float w = alpha / (1.0 + 0.12 * t * t);
+		vec3 drop = mix(texel.rgb, vec3(pt_luminance(texel.rgb)), 0.55);
+		weighted += (0.045 + light) * pt_srgb_to_linear(drop) * w;
+		weights += w;
+		transmission *= 1.0 - alpha;
+	}
+	return vec4(weighted / max(weights, 0.0001), 1.0 - transmission);
+}
+
+vec3 shadowTransmission(vec3 o, vec3 d, float tMax, bool useIgnore, vec3 ignoreMin, vec3 ignoreMax) {
+	rayQueryEXT rq;
+	uint flags = useIgnore ? gl_RayFlagsNoOpaqueEXT : gl_RayFlagsTerminateOnFirstHitEXT;
+	rayQueryInitializeEXT(rq, pt_scene, flags, MASK_SHADOW, o, 0.0, d, tMax);
+	vec3 transmission = vec3(1);
+	while (rayQueryProceedEXT(rq)) {
+		if (useIgnore) {
+			vec3 p = o + d * rayQueryGetIntersectionTEXT(rq, false);
+			if (all(greaterThan(p, ignoreMin)) && all(lessThan(p, ignoreMax))) continue;
+		}
+		uvec2 info;
+		float lod;
+		float a = candidateAlpha(rq, useIgnore ? 0.0 : shadowPixelFootprint, info, lod);
+
+		if ((info.y & MATERIAL_NETHER_PORTAL) != 0u) return vec3(0);
+		if ((info.y & MATERIAL_WATER) != 0u) continue;
+		if ((info.y & MATERIAL_GLASS) != 0u) {
+			transmission *= glassFilter(info, a, true);
+			if (max(max(transmission.r, transmission.g), transmission.b) < 0.001) return vec3(0);
+			continue;
+		}
+		if (layerOf(info) == 1 && lod > 0.0) {
+			float coverage = mix(step(PT_ALPHA_CUTOFF, a), a, smoothstep(0.0, 1.0, lod));
+			transmission *= 1.0 - coverage;
+			if (max(max(transmission.r, transmission.g), transmission.b) < 0.001) return vec3(0);
+			continue;
+		}
+		if (layerOf(info) == 2 || a <= PT_ALPHA_CUTOFF) continue;
+		rayQueryConfirmIntersectionEXT(rq);
+		rayQueryTerminateEXT(rq);
+	}
+	return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT ? transmission : vec3(0);
+}
+
+float maxc(vec3 v) { return max(v.x, max(v.y, v.z)); }
+
+bool cloudFilled(ivec2 cell, out vec3 color) {
+	ivec2 size = textureSize(pt_clouds, 0);
+	vec4 t = texelFetch(pt_clouds, ivec2(((cell % size) + size) % size), 0);
+	color = t.rgb;
+	return t.a > 0.04;
+}
+
+bool traceClouds(vec3 o, vec3 d, float tMax, out float tHit, out vec3 n, out vec3 color) {
+	int mode = int(pt.cloudA.w + 0.5);
+	if (mode == 0) return false;
+	float yb = pt.cloudA.z, thick = mode == 2 ? 4.0 : 0.0;
+	float t0, t1;
+	if (abs(d.y) < 1e-6) {
+		if (o.y < yb || o.y > yb + thick) return false;
+		t0 = 0.0;
+		t1 = tMax;
+	} else {
+		float ta = (yb - o.y) / d.y, tb = (yb + thick - o.y) / d.y;
+		t0 = max(min(ta, tb), 0.0);
+		t1 = min(max(ta, tb), tMax);
+	}
+	float horiz = length(d.xz);
+	if (horiz > 1e-6) t1 = min(t1, pt.cloudB.w / horiz);
+	if (t0 > t1) return false;
+
+	vec2 off = pt.cloudA.xy;
+	vec3 p = o + d * t0;
+	vec2 c = (p.xz + off) / 12.0;
+	ivec2 cell = ivec2(floor(c));
+
+	n = vec3(0.0, d.y > 0.0 ? -1.0 : 1.0, 0.0);
+	if (thick == 0.0) {
+		tHit = t0;
+		return cloudFilled(cell, color);
+	}
+	vec2 dir = d.xz;
+	ivec2 stp = ivec2(sign(dir));
+	vec2 tDelta = vec2(abs(dir.x) > 1e-8 ? 12.0 / abs(dir.x) : 1e30, abs(dir.y) > 1e-8 ? 12.0 / abs(dir.y) : 1e30);
+	vec2 next = vec2(cell + max(stp, ivec2(0))) * 12.0;
+	vec2 tNext = vec2(abs(dir.x) > 1e-8 ? t0 + (next.x - (p.x + off.x)) / dir.x : 1e30,
+					  abs(dir.y) > 1e-8 ? t0 + (next.y - (p.z + off.y)) / dir.y : 1e30);
+	float t = t0;
+	for (int i = 0; i < 160; i++) {
+		if (cloudFilled(cell, color)) {
+			tHit = t;
+			return true;
+		}
+		if (tNext.x < tNext.y) {
+			t = tNext.x;
+			tNext.x += tDelta.x;
+			cell.x += stp.x;
+			n = vec3(-float(stp.x), 0.0, 0.0);
+		} else {
+			t = tNext.y;
+			tNext.y += tDelta.y;
+			cell.y += stp.y;
+			n = vec3(0.0, 0.0, -float(stp.y));
+		}
+		if (t > t1) return false;
+	}
+	return false;
+}
+
+PtSurface readSurface(vec3 dir, Hit h, out vec3 ng, out uint materialKey, out bool dynamicSurface) {
+	SectionEntry e = section(h.entry);
+	uint q = quadIndex(e, h.geom, h.prim);
+	ivec3 c = triCorners(h.prim);
+	Positions P = Positions(e.addr);
+	vec3 p0 = P.p[q * 4 + c.x], p1 = P.p[q * 4 + c.y], p2 = P.p[q * 4 + c.z];
+	vec2 t0 = readUV(e, q * 4 + c.x), t1 = readUV(e, q * 4 + c.y), t2 = readUV(e, q * 4 + c.z);
+	vec2 uv = t0 * (1.0 - h.bary.x - h.bary.y) + t1 * h.bary.x + t2 * h.bary.y;
+	uvec2 info = infoBuffer(e).q[q];
+	uint tex = texId(info);
+
+	vec3 e1 = p1 - p0, e2 = p2 - p0;
+	ng = normalize(cross(e1, e2));
+	if (dot(ng, dir) > 0.0) ng = -ng;
+
+	vec2 d1 = t1 - t0, d2 = t2 - t0;
+	float det = d1.x * d2.y - d1.y * d2.x;
+	vec3 T, B;
+	if (abs(det) > 1e-12) {
+		T = (e1 * d2.y - e2 * d1.y) / det;
+		B = (e2 * d1.x - e1 * d2.x) / det;
+		T = normalize(T - ng * dot(ng, T));
+		B = normalize(B - ng * dot(ng, B) - T * dot(T, B));
+	} else {
+		T = normalize(abs(ng.y) < 0.99 ? cross(vec3(0, 1, 0), ng) : cross(vec3(1, 0, 0), ng));
+		B = cross(ng, T);
+	}
+
+	PtMaterialInput m;
+	float lod = tex == 0u ? terrainLod(e, q, h.prim, dir, primaryPixelAngle * h.t, e1, e2) : 0.0;
+	m.albedo = sampleAlbedo(tex, uv, lod);
+	if (tex == 0u) {
+		m.normalTex = textureLod(pt_atlas_normal, uv, 0.0);
+		m.specularTex = textureLod(pt_atlas_specular, uv, 0.0);
+	} else {
+		uint base = (tex - 1u) * 3u;
+		m.normalTex = textureLod(pt_textures[nonuniformEXT(base + 1u)], uv, 0.0);
+		m.specularTex = textureLod(pt_textures[nonuniformEXT(base + 2u)], uv, 0.0);
+	}
+	m.tint = vec3((info.x >> 16) & 255u, (info.x >> 8) & 255u, info.x & 255u) / 255.0;
+	m.tbn = mat3(T, B, ng);
+	m.blockLight = (info.y & MATERIAL_PARTICLE) == 0u ? int(info.y & 15u) : 0;
+	m.layer = layerOf(info);
+	m.flags = (info.y & (1u << 6)) != 0u ? PT_FLAG_EMISSIVE : 0;
+	if (tex != 0u) m.flags |= PT_FLAG_ENTITY;
+	materialKey = packUnorm4x8(vec4(m.albedo.rgb * m.tint, m.specularTex.r));
+	dynamicSurface = e.packedUV == 0u;
+	return pt_material(m);
+}
+
+uint diffuseHash(uint x) {
+	x ^= x >> 16;
+	x *= 0x7feb352du;
+	x ^= x >> 15;
+	x *= 0x846ca68bu;
+	return x ^ (x >> 16);
+}
+
+float randomLight(inout uint rng) {
+	rng = diffuseHash(rng + 0x9e3779b9u);
+	return float(rng >> 8) * (1.0 / 16777216.0);
+}
+
+uvec4 lightCell(vec3 pos) {
+	ivec3 cell = ivec3(floor(pos / 16.0)) - pt.gridOrigin.xyz;
+	if (any(lessThan(cell, ivec3(0))) || any(greaterThanEqual(cell, pt.gridDims.xyz))) return uvec4(0);
+	uint i = uint((cell.z * pt.gridDims.y + cell.y) * pt.gridDims.x + cell.x);
+	return Cells(pt.gridCellsAddr).c[i];
+}
+
+vec3 lightResponse(PtSurface s, vec3 ng, vec3 wi, vec3 wo, bool diffuseOnly) {
+	if (!diffuseOnly) return pt_brdf(s, ng, wi, wo);
+	return s.albedo * (1.0 - s.metallic) * (1.0 - s.f0) * s.ao * (max(dot(s.normal, wi), 0.0) / PT_PI);
+}
+
+bool blockLightOutsideRange(PtLight light, float distanceSquared) {
+#ifdef PT_BLOCK_LIGHT_BOUNDED_RANGE
+	float range = light.level + 1.0;
+	return distanceSquared >= range * range;
+#else
+	return false;
+#endif
+}
+
+vec3 evaluateBlockLight(PtLight light, PtSurface surface, vec3 ng, vec3 pos, vec3 wo, bool diffuseOnly) {
+	vec3 toLight = light.pos - pos;
+	float distanceSquared = dot(toLight, toLight);
+	if (dot(ng, toLight) <= 0.0 || blockLightOutsideRange(light, distanceSquared)) return vec3(0);
+
+	float distance = sqrt(distanceSquared);
+	vec3 wi = toLight / max(distance, 1e-4);
+	vec3 irradiance = pt_block_light(light.color, light.level, distance);
+	if (maxc(irradiance) < 1e-5) return vec3(0);
+	vec3 contribution = lightResponse(surface, ng, wi, wo, diffuseOnly) * irradiance;
+	if (maxc(contribution) < 1e-6) return vec3(0);
+	vec3 lo = floor(light.pos) - 0.001, hi = floor(light.pos) + 1.001;
+	return contribution * shadowTransmission(pos + ng * 0.002, wi, distance, true, lo, hi);
+}
+
+vec3 entityLighting(PtSurface s, vec3 ng, vec3 pos, vec3 dir, bool diffuseOnly) {
+	vec3 total = vec3(0);
+	Lights sources = Lights(pt.dynamicLightsAddr);
+	for (uint i = 0u; i < pt.dynamicLightCount; i++) {
+		PtLight light = sources.l[i];
+		vec3 delta = light.pos - pos;
+		float distance = length(delta);
+		if (dot(ng, delta) <= 0.0 || distance >= light.level + 1.0) continue;
+		vec3 wi = delta / max(0.001, distance);
+		vec3 value = lightResponse(s, ng, wi, -dir, diffuseOnly) * pt_block_light(light.color, light.level, distance);
+		if (maxc(value) < 1e-6) continue;
+		total += value * shadowTransmission(pos + ng * 0.002, wi, distance, true, light.pos - 0.55, light.pos + 0.55);
+	}
+	return total;
+}
+
+vec3 directLight(PtSurface s, vec3 ng, vec3 pos, vec3 dir, bool skipGridEmission, bool diffuseOnly, bool weighted, uint rng) {
+	vec3 wo = -dir;
+	vec3 L = vec3(0);
+	vec3 origin = pos + ng * 0.002;
+	vec3 emission = s.emission;
+
+	vec3 emitterBlock = floor(pos - ng * 0.002);
+
+	if (pt.sunDir.w > 0.0) {
+		vec3 sd = normalize(pt.sunDir.xyz);
+		vec3 E = pt_sun_irradiance();
+		if (maxc(E) > 0.0 && dot(ng, sd) > 0.0) {
+			vec3 f = lightResponse(s, ng, sd, wo, diffuseOnly);
+			if (maxc(f) > 0.0) L += f * E * shadowTransmission(origin, sd, 8192.0, false, vec3(0), vec3(0));
+		}
+		vec3 md = normalize(pt.moonDir.xyz);
+		E = pt_moon_irradiance();
+		if (maxc(E) > 0.0 && dot(ng, md) > 0.0) {
+			vec3 f = lightResponse(s, ng, md, wo, diffuseOnly);
+			if (maxc(f) > 0.0) L += f * E * shadowTransmission(origin, md, 8192.0, false, vec3(0), vec3(0));
+		}
+	}
+
+	uvec4 cell = lightCell(pos);
+	uint count = min(cell.y, uint(PT_MAX_LIGHTS_PER_PIXEL));
+	bool sampleLights = weighted && count > 2u;
+	Lights lights = Lights(pt.lightsAddr);
+	Indices indices = Indices(pt.gridIndicesAddr);
+	float weightSum = 0.0;
+	vec2 selectedWeights = vec2(0);
+	uvec2 selected = uvec2(0);
+	for (uint i = 0u; i < count; i++) {
+		uint id = indices.i[cell.x + i];
+		PtLight light = lights.l[id];
+		if (skipGridEmission && all(equal(floor(light.pos), emitterBlock))) emission = vec3(0);
+		if (!sampleLights) {
+			L += evaluateBlockLight(light, s, ng, pos, wo, diffuseOnly);
+			continue;
+		}
+		vec3 toLight = light.pos - pos;
+		float distanceSquared = dot(toLight, toLight);
+		if (dot(ng, toLight) <= 0.0 || blockLightOutsideRange(light, distanceSquared)) continue;
+
+		float distance = sqrt(distanceSquared);
+		vec3 E = pt_block_light(light.color, light.level, distance);
+		if (maxc(E) < 1e-5) continue;
+		vec3 wi = toLight / max(distance, 1e-4);
+		float weight = pt_luminance(max(E, vec3(0))) * max(0.05, dot(s.normal, wi));
+		if (weight <= 0.0) continue;
+		weightSum += weight;
+		for (int k = 0; k < 2; k++) {
+			if (selectedWeights[k] == 0.0 || randomLight(rng) * weightSum < weight) {
+				selected[k] = id;
+				selectedWeights[k] = weight;
+			}
+		}
+	}
+	if (weightSum > 0.0) {
+		vec3 a = evaluateBlockLight(lights.l[selected.x], s, ng, pos, wo, diffuseOnly);
+		vec3 b = selected.x == selected.y ? a : evaluateBlockLight(lights.l[selected.y], s, ng, pos, wo, diffuseOnly);
+		L += 0.5 * weightSum * (a / selectedWeights.x + b / selectedWeights.y);
+	}
+	return L + emission;
+}
+
+struct SurfacePixel {
+	vec4 directDepth;
+	uvec4 guides;
+	vec4 diffuse;
+	uvec4 reflection;
+};
+struct DiffusePixel {
+	vec4 radianceCount;
+	uvec4 guides;
+};
+layout(buffer_reference, std430) buffer SurfacePixels { SurfacePixel pixels[]; };
+layout(buffer_reference, std430) buffer DiffusePixels { DiffusePixel pixels[]; };
+layout(buffer_reference, std430) buffer FilteredGi { vec4 pixels[]; };
+
+vec3 cameraDirectionAt(ivec2 pixel, mat4 inverseProjection) {
+	vec2 ndc = (vec2(pixel) + 0.5) / vec2(pt.resolution.xy) * 2.0 - 1.0;
+	vec4 p = inverseProjection * vec4(ndc, 0.5, 1.0);
+	return normalize(p.xyz / p.w);
+}
+
+vec3 cameraDirection(ivec2 pixel) { return cameraDirectionAt(pixel, pt.invViewProj); }
+bool giDenoiseEnabled() { return (pt.resolution.w & 16u) != 0u; }
+
+int pixelIndex(ivec2 pixel, int width) { return pixel.y * width + pixel.x; }
+
+vec3 waterScatterColor() {
+	return pt_srgb_to_linear(pt.waterFog.rgb);
+}
+
+vec3 waterTransmission(float distance) {
+	float start = max(pt.waterFogStart, 0.0);
+	float end = max(pt.waterFog.w, start + 1.0);
+	float clarity = 1.0 - smoothstep(start, end, distance);
+	return max(vec3(0.0001), clarity * exp(-vec3(0.018, 0.011, 0.003) * min(distance, 24.0)));
+}
+
+vec3 applyWaterVolume(vec3 radiance, uint packedDistance) {
+	if (packedDistance == 0u) return radiance;
+	return mix(waterScatterColor(), radiance, waterTransmission(uintBitsToFloat(packedDistance)));
+}
+
+vec3 underwaterSkyFloor(PtSurface s, vec3 ng, uint flags, vec3 direct) {
+	float skylight = float((flags >> 26) & 15u) / 15.0;
+	float daylight = smoothstep(-0.15, 0.3, pt.sunDir.y) * mix(0.5, 1.0, pt.skyColor.w);
+	float face = mix(0.62, 1.0, max(0.0, ng.y));
+	vec3 floorLight = s.albedo * (1.0 - s.metallic) * s.ao * skylight * skylight
+		* face * mix(0.025, 0.39, daylight) * vec3(0.67, 0.82, 1.0);
+	float missing = max(0.0, pt_luminance(floorLight - direct));
+	return direct + floorLight * (missing / max(pt_luminance(floorLight), 1e-5));
+}
+
+float waterInsideFresnel(float cosIncident) {
+	const float eta = 1.333;
+	float cosTransmittedSquared = 1.0 - eta * eta * (1.0 - cosIncident * cosIncident);
+	if (cosTransmittedSquared <= 0.0) return 1.0;
+	float cosTransmitted = sqrt(cosTransmittedSquared);
+	float s = (eta * cosIncident - cosTransmitted) / (eta * cosIncident + cosTransmitted);
+	float p = (cosIncident - eta * cosTransmitted) / (cosIncident + eta * cosTransmitted);
+	return 0.5 * (s * s + p * p);
+}
+
+vec3 underwaterReflection(vec3 origin, vec3 direction, float angle) {
+	Hit h, glass;
+	vec3 fog = waterScatterColor();
+	if (!traceSceneGeometry(origin, direction, h, glass) || (hitInfo(h).y & MATERIAL_WATER) != 0u
+			|| h.t >= pt.waterFog.w) return fog;
+	vec3 normal;
+	uint material;
+	bool dynamicSurface;
+	primaryPixelAngle = angle;
+	PtSurface surface = readSurface(direction, h, normal, material, dynamicSurface);
+	primaryPixelAngle = 0.0;
+	vec3 pos = origin + direction * h.t;
+	shadowPixelFootprint = angle * h.t / sqrt(max(abs(dot(normal, direction)), 0.18));
+	vec3 radiance = directLight(surface, normal, pos, direction, false, false, false, 0u)
+		+ entityLighting(surface, normal, pos, direction, false);
+	shadowPixelFootprint = 0.0;
+	radiance = underwaterSkyFloor(surface, normal, hitInfo(h).y, radiance);
+	if (glass.t > 0.0) radiance *= glassAlongRay(origin, direction, h.t);
+	return mix(fog, radiance, waterTransmission(h.t));
+}
+
+vec3 particleLighting(uint flags) {
+	float block = float(flags & 15u) / 15.0;
+	float sky = float((flags >> 26) & 15u) / 15.0;
+	vec3 light = vec3(0.012);
+	if (sky > 0.0 && pt.sunDir.w > 0.0) {
+		bool previous = pt_indirectSky;
+		pt_indirectSky = true;
+		vec3 ambient = pt_sky(vec3(0, 1, 0)) * ptSkyLightScale;
+		pt_indirectSky = previous;
+		vec3 direct = pt_sun_irradiance() + pt_moon_irradiance();
+		light += sky * sky * (0.55 * ambient + 0.13 * sky * sky * direct);
+	}
+	if (block > 0.0) {
+		light += block * block * pt_block_light(vec3(1.0, 0.63, 0.31), 15.0, 2.0) * 0.5;
+	}
+	return light;
+}
+
+vec3 shadeHit(vec3 origin, vec3 direction, Hit hit) {
+	vec3 ng;
+	uint key;
+	bool dynamicSurface;
+	PtSurface s = readSurface(direction, hit, ng, key, dynamicSurface);
+	vec3 pos = origin + direction * hit.t;
+	return directLight(s, ng, pos, direction, false, false, false, 0u) + entityLighting(s, ng, pos, direction, false);
+}
+
+vec3 aboveWaterRadiance(vec3 origin, vec3 direction, float angle) {
+	Hit hit, glass;
+	bool found = traceSceneGeometry(origin, direction, hit, glass);
+	float depth = found ? hit.t : 8192.0;
+	float cloudDepth;
+	vec3 cloudNormal, cloudColor;
+	vec3 color;
+	if (traceClouds(origin, direction, depth, cloudDepth, cloudNormal, cloudColor)) {
+		color = pt_cloud(cloudNormal, cloudColor * pt.cloudB.rgb);
+		depth = cloudDepth;
+	} else if (found) {
+		primaryPixelAngle = angle;
+		color = shadeHit(origin, direction, hit);
+		primaryPixelAngle = 0.0;
+	} else {
+		color = pt_sky(direction);
+	}
+	return glass.t > 0.0 && glass.t < depth ? color * glassAlongRay(origin, direction, depth) : color;
+}
+
+vec3 waterRippleNormal(vec3 point, vec3 normal, float footprint) {
+
+	vec2 xz = (point.xz + pt.waterWaveAnchor) * (2.0 * PT_PI / 64.0);
+	float time = pt.params.x;
+	vec2 slope = 0.012 * normalize(vec2(15, 9)) * cos(dot(xz, vec2(15, 9)) - time * 1.7)
+		+ 0.0065 * normalize(vec2(-10, 22)) * cos(dot(xz, vec2(-10, 22)) + time * 2.2)
+		+ 0.0035 * normalize(vec2(31, -17)) * cos(dot(xz, vec2(31, -17)) - time * 3.1);
+	float strength = abs(normal.y) * (1.0 - smoothstep(0.18, 0.85, footprint));
+	return normalize(normal + vec3(slope.x, 0.0, slope.y) * strength);
+}
+
+vec3 waterInterface(vec3 origin, vec3 direction, Hit water, float angle) {
+	vec3 normal;
+	uint material;
+	bool dynamicSurface;
+	readSurface(direction, water, normal, material, dynamicSurface);
+	vec3 point = origin + direction * water.t;
+	float fresnel = waterInsideFresnel(clamp(dot(normal, -direction), 0.0, 1.0));
+	bool reflections = (pt.resolution.w & 4u) != 0u;
+	vec3 fog = waterScatterColor();
+	vec3 color = fog;
+	if (fresnel < 1.0 || !reflections) {
+		vec3 transmitted = fresnel < 1.0 ? refract(direction, normal, 1.333) : direction;
+		color = aboveWaterRadiance(point - normal * 0.002, transmitted, angle);
+
+		vec3 absorption = exp(-vec3(0.055, 0.032, 0.018) * water.t);
+		color = mix(fog, color, absorption);
+	}
+	if (reflections && fresnel > 0.0) {
+		float footprint = angle * water.t / max(abs(dot(normal, direction)), 0.12);
+		vec3 rippled = reflect(direction, waterRippleNormal(point, normal, footprint));
+		vec3 reflectedDirection = dot(rippled, normal) > 0.001 ? rippled : reflect(direction, normal);
+		vec3 reflected = underwaterReflection(point + normal * 0.002, reflectedDirection, angle);
+		color = mix(color, reflected, fresnel);
+	}
+	return color;
+}
+
+SurfacePixel traceScene(vec3 orig, vec3 dir, float angle) {
+	primaryPixelAngle = angle;
+	SurfacePixel result = SurfacePixel(vec4(0), uvec4(0), vec4(0), uvec4(0));
+	Hit h, glass;
+	bool hit = traceSceneGeometry(orig, dir, h, glass);
+	bool waterInterfaceHit = pt.underwater != 0u && hit && (hitInfo(h).y & MATERIAL_WATER) != 0u;
+	primaryPixelAngle = 0.0;
+	float tScene = hit ? h.t : 8192.0;
+	float tCloud;
+	vec3 cloudN, cloudColor;
+	if (waterInterfaceHit) {
+		result.directDepth.rgb = h.t < pt.waterFog.w ? waterInterface(orig, dir, h, angle) : waterScatterColor();
+	} else if (traceClouds(orig, dir, tScene, tCloud, cloudN, cloudColor)) {
+		result.directDepth.rgb = pt_cloud(cloudN, cloudColor * pt.cloudB.rgb);
+		tScene = tCloud;
+	} else if (hit) {
+		vec3 ng;
+		uint key;
+		bool dynamicSurface;
+		primaryPixelAngle = angle;
+		PtSurface s = readSurface(dir, h, ng, key, dynamicSurface);
+		primaryPixelAngle = 0.0;
+		vec3 pos = orig + dir * h.t;
+		shadowPixelFootprint = angle * h.t / sqrt(max(abs(dot(ng, dir)), 0.18));
+		result.directDepth = vec4(directLight(s, ng, pos, dir, false, false, false, 0u)
+			+ entityLighting(s, ng, pos, dir, false), h.t);
+		shadowPixelFootprint = 0.0;
+		uint flags = hitInfo(h).y;
+		if (pt.underwater != 0u) {
+			result.directDepth.rgb = underwaterSkyFloor(s, ng, flags, result.directDepth.rgb);
+		}
+		result.guides = uvec4(packSnorm4x8(vec4(ng, 0)), packSnorm4x8(vec4(s.normal, 0)), key, 0u);
+		result.diffuse = vec4(s.albedo * (1.0 - s.metallic) * s.ao * (1.0 - s.f0), dynamicSurface ? 0.0 : 1.0);
+		vec4 specular = vec4(s.f0, s.roughness);
+		bool water = (flags & MATERIAL_WATER) != 0u;
+		if (water) specular = vec4(vec3(0.02), 0.022);
+		result.reflection = uvec4(floatBitsToUint(h.t), result.guides.x, (water ? result.guides.x | (1u << 24) : result.guides.y),
+			packUnorm4x8(specular));
+	} else {
+		result.directDepth.rgb = pt_sky(dir);
+	}
+	float waterDepth = pt.underwater != 0u ? tScene : 0.0;
+	result.guides.w = floatBitsToUint(waterDepth);
+
+	if (glass.t > 0.0 && glass.t < tScene) {
+		vec3 transmission = glassAlongRay(orig, dir, tScene);
+		result.directDepth.rgb *= transmission;
+		result.diffuse.rgb *= transmission;
+		vec3 ng;
+		uint key;
+		bool dynamicSurface;
+		PtSurface material = readSurface(dir, glass, ng, key, dynamicSurface);
+		result.reflection = uvec4(floatBitsToUint(glass.t), packSnorm4x8(vec4(ng, 0)),
+			packSnorm4x8(vec4(material.normal, 0)) | (1u << 24), packUnorm4x8(vec4(vec3(0.04), 0.008)));
+	}
+
+	Hit oh;
+	float oa;
+	if (traceOverlay(orig, dir, tScene + OVERLAY_EPS, oh, oa)) {
+		uint flags = hitInfo(oh).y;
+		bool bubble = (flags & MATERIAL_BUBBLE) != 0u;
+		bool isParticle = (flags & MATERIAL_PARTICLE) != 0u;
+		bool litParticle = isParticle && (flags & (1u << 6)) == 0u;
+		bool underwaterParticle = oh.t < waterDepth && litParticle;
+		bool suspended = underwaterParticle && (flags & MATERIAL_SUSPENDED_PARTICLE) != 0u;
+		float alpha = bubble || isParticle ? oa : (oa >= 0.5 ? 1.0 : oa);
+		vec3 overlayColor;
+		if (bubble || underwaterParticle) {
+			vec3 ng;
+			uint key;
+			bool dynamicSurface;
+			PtSurface particle = readSurface(dir, oh, ng, key, dynamicSurface);
+			float blockLight = float(flags & 15u) / 15.0;
+			float skyLight = float((flags >> 26) & 15u) / 15.0;
+			float daylight = smoothstep(-0.15, 0.3, pt.sunDir.y) * pt.skyColor.w;
+			float light = max(blockLight, skyLight * daylight);
+			overlayColor = particle.albedo * (0.055 + 0.55 * light);
+			if (underwaterParticle && !bubble) alpha *= (suspended ? 0.2 : 1.0) * smoothstep(0.06, 0.45, light);
+
+			vec3 scatter = waterScatterColor();
+			if (oh.t < waterDepth) {
+				overlayColor = scatter + (overlayColor - scatter)
+					* (waterTransmission(oh.t) / waterTransmission(waterDepth));
+			}
+		} else if (litParticle) {
+			vec3 ng;
+			uint key;
+			bool dynamicSurface;
+			PtSurface particle = readSurface(dir, oh, ng, key, dynamicSurface);
+			overlayColor = particle.albedo * particleLighting(flags) + particle.emission;
+		} else {
+			overlayColor = shadeHit(orig, dir, oh);
+		}
+		result.directDepth.rgb = mix(result.directDepth.rgb, overlayColor, alpha);
+		result.diffuse.rgb *= 1.0 - alpha;
+		if (alpha == 1.0) result.reflection = uvec4(0);
+		else {
+			float covered = float(result.reflection.y >> 24) / 255.0;
+			result.reflection.y = (result.reflection.y & 0xFFFFFFu)
+				| (uint(round(255.0 * (alpha + covered * (1.0 - alpha)))) << 24);
+		}
+	}
+	if (pt.renderOptions.y != 0u) {
+		vec4 weather = traceWeather(orig, dir, tScene);
+		result.directDepth.rgb = mix(result.directDepth.rgb, weather.rgb, weather.a);
+		result.diffuse.rgb *= 1.0 - weather.a;
+		float overlay = float(result.reflection.y >> 24) / 255.0;
+		result.reflection.y = (result.reflection.y & 0xFFFFFFu)
+			| (uint(round(255.0 * (overlay + weather.a * (1.0 - overlay)))) << 24);
+	}
+	return result;
+}
+
+vec3 diffuseDirection(vec3 n, uvec2 pixel, uint sampleIndex, uint samples) {
+	uint seed = diffuseHash(pixel.x + 65537u * pixel.y + 0x9e3779b9u * pt.frameIndex);
+	vec2 u = vec2(seed >> 16, seed & 65535u) * (1.0 / 65536.0);
+	vec3 tangent = normalize(cross(abs(n.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0), n));
+	float angle = 2.0 * PT_PI * (u.y + float(sampleIndex) / float(samples));
+	u.x = fract(u.x + float(sampleIndex) * 0.618034);
+	return sqrt(u.x) * (cos(angle) * tangent + sin(angle) * cross(n, tangent)) + sqrt(1.0 - u.x) * n;
+}
+
+ivec2 diffuseSamplePixel(ivec2 halfPixel, uint frame) {
+	ivec2 phase = ivec2(int(frame & 1u), int((frame >> 1u) & 1u));
+	return min(2 * halfPixel + phase, ivec2(pt.resolution.xy) - 1);
+}
+
+const uint CACHE_CAPACITY = 1u << 17;
+const uint CACHE_UPDATES = 4096u;
+const uint CACHE_UPDATE_WIDTH = 512u;
+const uint CACHE_MAX_AGE = 48u;
+struct CacheEntry {
+	ivec4 cellFace;
+	uvec4 signature;
+	vec4 radianceCount;
+	uint stamp;
+	uint bounceRG, bounceB;
+};
+layout(buffer_reference, std430) buffer CacheEntries { CacheEntry entries[]; };
+
+bool worldCacheEnabled() { return (pt.resolution.w & 1u) != 0u; }
+
+uint cacheSlot(ivec4 key) {
+	uint hash = diffuseHash(uint(key.x) ^ diffuseHash(uint(key.y)));
+	return diffuseHash(hash ^ diffuseHash(uint(key.z)) ^ uint(key.w)) & (CACHE_CAPACITY - 1u);
+}
+
+uint skySignature() {
+	uint weather = uint(clamp(pt.skyColor.w, 0.0, 1.0) * 8.0);
+	uint sun = packSnorm4x8(vec4(pt.sunDir.xyz, 0));
+	uint moon = packSnorm4x8(vec4(pt.moonDir.xyz, pt.moonDir.w));
+	return diffuseHash(uint(pt.cacheAnchorEpoch.w) ^ diffuseHash(sun) ^ diffuseHash(moon) ^ weather ^ (uint(pt.camPos.w * 8.0) << 8));
+}
+
+uint cacheStride(ivec2 halfSize) {
+	uint total = uint(halfSize.x) * uint(halfSize.y);
+	return max(1u, (total + CACHE_UPDATES - 1u) / CACHE_UPDATES);
+}
+
+uint cacheUpdateCount(ivec2 halfSize, uint stride) {
+	uint total = uint(halfSize.x) * uint(halfSize.y);
+	uint phase = pt.frameIndex % stride;
+	return total <= phase ? 0u : (total - phase - 1u) / stride + 1u;
+}
+
+vec3 cachedBounce(CacheEntry entry) {
+	return vec3(unpackHalf2x16(entry.bounceRG), unpackHalf2x16(entry.bounceB).x);
+}
+
+void storeBounce(inout CacheEntry entry, vec3 bounce) {
+	bounce = clamp(bounce, 0.0, 65504.0);
+	entry.bounceRG = packHalf2x16(bounce.rg);
+	entry.bounceB = packHalf2x16(vec2(bounce.b, 0));
+}
+
+void updateWorldCache(uint index, ivec2 halfSize) {
+	if (index >= cacheUpdateCount(halfSize, cacheStride(halfSize))) return;
+	CacheEntry update = CacheEntries(pt.cacheUpdatesAddr).entries[index];
+	if (update.radianceCount.a == 0.0) return;
+	CacheEntries cache = CacheEntries(pt.worldCacheAddr);
+	uint slot = cacheSlot(update.cellFace);
+	uint stamp = pt.frameIndex + 1u;
+
+	uint oldStamp = atomicExchange(cache.entries[slot].stamp, stamp);
+	if (oldStamp == stamp) return;
+	vec4 result = update.radianceCount;
+	vec3 bounce = cachedBounce(update);
+	if (oldStamp != 0u && stamp - oldStamp <= CACHE_MAX_AGE
+			&& cache.entries[slot].cellFace == update.cellFace && cache.entries[slot].signature == update.signature) {
+		vec4 old = cache.entries[slot].radianceCount;
+		float count = min(old.a + 1.0, 8.0);
+		result = vec4(mix(old.rgb, result.rgb, 1.0 / count), count);
+		vec3 oldBounce = vec3(unpackHalf2x16(cache.entries[slot].bounceRG), unpackHalf2x16(cache.entries[slot].bounceB).x);
+		bounce = mix(oldBounce, bounce, 1.0 / count);
+	}
+	cache.entries[slot].cellFace = update.cellFace;
+	cache.entries[slot].signature = update.signature;
+	cache.entries[slot].radianceCount = result;
+	storeBounce(update, bounce);
+	cache.entries[slot].bounceRG = update.bounceRG;
+	cache.entries[slot].bounceB = update.bounceB;
+}
+
+vec3 secondBounce(vec3 pos, vec3 ng, PtSurface surface, uint rng) {
+	vec3 wi = diffuseDirection(surface.normal, uvec2(rng, diffuseHash(rng)), 0u, 1u);
+	if (dot(ng, wi) <= 0.0) return vec3(0);
+	vec3 origin = pos + ng * 0.002;
+	Hit hit, glass;
+	bool hasSurface = traceSceneGeometry(origin, wi, hit, glass);
+	float limit = hasSurface ? hit.t : 8192.0;
+	float tCloud;
+	vec3 cloudNormal, cloudColor;
+	vec3 light;
+	if (traceClouds(origin, wi, limit, tCloud, cloudNormal, cloudColor)) {
+		light = pt_cloud(cloudNormal, cloudColor * pt.cloudB.rgb) * ptSkyLightScale;
+		limit = tCloud;
+	} else if (hasSurface) {
+		vec3 lastNormal;
+		uint material;
+		bool dynamicSurface;
+		PtSurface last = readSurface(wi, hit, lastNormal, material, dynamicSurface);
+
+		if (dynamicSurface) return vec3(0);
+		light = directLight(last, lastNormal, origin + wi * hit.t, wi, maxc(last.emission) > 0.0,
+			true, (pt.resolution.w & 2u) != 0u, diffuseHash(rng));
+	} else {
+		pt_indirectSky = true;
+		light = pt_sky(wi) * (pt.sunDir.w > 0.0 ? ptSkyLightScale : 1.0);
+	}
+	if (glass.t > 0.0 && glass.t < limit) light *= glassAlongRay(origin, wi, limit);
+	return light * surface.albedo * (1.0 - surface.metallic) * (1.0 - surface.f0) * surface.ao;
+}
+
+vec3 secondaryHitRadiance(vec3 origin, vec3 direction, Hit h, uint rng, bool trainCache, bool sampleLights, bool diffusePath, inout CacheEntry update) {
+	vec3 ng;
+	uint material;
+	bool dynamicSurface;
+	PtSurface surface = readSurface(direction, h, ng, material, dynamicSurface);
+	vec3 pos = origin + direction * h.t;
+	bool broadDiffuse = !dynamicSurface && surface.roughness >= 0.45 && surface.metallic <= 0.1
+		&& maxc(surface.f0) <= 0.1 && maxc(surface.emission) <= 0.0;
+	bool canReuse = broadDiffuse && worldCacheEnabled();
+	bool extraBounce = diffusePath && (pt.resolution.w & 32u) != 0u;
+	if (canReuse) {
+		update.cellFace = ivec4(ivec3(floor((pos - ng * 0.002) * 4.0)) + pt.cacheAnchorEpoch.xyz * 4,
+			int(packSnorm4x8(vec4(ng, 0))));
+		update.signature = uvec4(section(h.entry).packedUV,
+			diffuseHash(material) ^ packSnorm4x8(vec4(surface.normal, 0)), lightCell(pos).z, skySignature());
+		if (!trainCache) {
+			CacheEntry cached = CacheEntries(pt.worldCacheAddr).entries[cacheSlot(update.cellFace)];
+			if (cached.stamp != 0u && pt.frameIndex + 1u - cached.stamp <= CACHE_MAX_AGE
+					&& cached.cellFace == update.cellFace && cached.signature == update.signature
+					&& cached.radianceCount.a >= 2.0) return cached.radianceCount.rgb
+						+ (extraBounce ? cachedBounce(cached) : vec3(0))
+						+ entityLighting(surface, ng, pos, direction, true);
+		}
+	}
+	vec3 result = directLight(surface, ng, pos, direction, !dynamicSurface && maxc(surface.emission) > 0.0,
+		broadDiffuse, sampleLights && (pt.resolution.w & 2u) != 0u, rng);
+	vec3 bounce = vec3(0);
+	if (canReuse && trainCache) {
+		update.radianceCount = vec4(result, 1);
+		if (extraBounce) {
+			bounce = secondBounce(pos, ng, surface, rng);
+			storeBounce(update, bounce);
+		}
+	} else if (extraBounce && broadDiffuse && !worldCacheEnabled()) {
+		bounce = secondBounce(pos, ng, surface, rng);
+	}
+	return result + bounce + entityLighting(surface, ng, pos, direction, broadDiffuse);
+}
+
+vec3 secondaryRadiance(vec3 origin, vec3 direction, uint rng, bool trainCache, bool sampleLights, bool diffusePath, out CacheEntry update, out float hitDistance) {
+	update = CacheEntry(ivec4(0), uvec4(0), vec4(0), 0u, 0u, 0u);
+	Hit h, glass;
+	bool hit = traceSceneGeometry(origin, direction, h, glass);
+	float limit = hit ? h.t : 8192.0;
+	float tCloud;
+	vec3 nCloud, colorCloud;
+	vec3 radiance;
+	if (traceClouds(origin, direction, limit, tCloud, nCloud, colorCloud)) {
+		radiance = pt_cloud(nCloud, colorCloud * pt.cloudB.rgb) * (diffusePath ? ptSkyLightScale : 1.0);
+		limit = tCloud;
+		hitDistance = tCloud;
+	} else if (hit) {
+		hitDistance = section(h.entry).packedUV == 0u ? -h.t : h.t;
+		radiance = secondaryHitRadiance(origin, direction, h, rng, trainCache, sampleLights, diffusePath, update);
+	} else {
+		pt_indirectSky = true;
+		hitDistance = 8192.0;
+		radiance = pt_sky(direction) * (diffusePath && pt.sunDir.w > 0.0 ? ptSkyLightScale : 1.0);
+	}
+	return glass.t > 0.0 && glass.t < limit ? radiance * glassAlongRay(origin, direction, limit) : radiance;
+}
+
+const uint DYNAMIC_DIFFUSE_GUIDE = 1u << 31;
+
+uint diffuseMaterialGuide(SurfacePixel surface) {
+	return (surface.guides.z & ~DYNAMIC_DIFFUSE_GUIDE)
+		| (surface.diffuse.a == 0.0 ? DYNAMIC_DIFFUSE_GUIDE : 0u);
+}
+
+vec4 diffuseHistory(SurfacePixel surface, vec3 cameraRelative, ivec2 halfSize, ivec2 currentHalfPixel,
+		out bool samePixel) {
+	samePixel = false;
+	bool dynamicSurface = surface.diffuse.a == 0.0;
+	if (pt.previousCamera.w == 0.0 || (dynamicSurface && !giDenoiseEnabled())) return vec4(0);
+	vec3 previousRelative = cameraRelative + pt.previousCamera.xyz;
+	vec4 clip = pt.previousProjection * vec4(previousRelative, 1);
+	if (clip.w <= 0.0) return vec4(0);
+	vec2 uv = clip.xy / clip.w * 0.5 + 0.5;
+	if (any(lessThan(uv, vec2(0))) || any(greaterThanEqual(uv, vec2(1)))) return vec4(0);
+	ivec2 pixel = ivec2(uv * vec2(pt.resolution.xy));
+	ivec2 hp = min(pixel / 2, halfSize - 1);
+	DiffusePixel previous = DiffusePixels(pt.previousGiAddr).pixels[pixelIndex(hp, halfSize.x)];
+	vec3 ng = unpackSnorm4x8(surface.guides.x).xyz;
+	vec3 ns = unpackSnorm4x8(surface.guides.y).xyz;
+	ivec2 previousPixel = diffuseSamplePixel(hp, pt.frameIndex - 1u);
+	vec3 previousPosition = cameraDirectionAt(previousPixel, pt.previousInverseProjection) * uintBitsToFloat(previous.guides.x);
+	float tolerance = min(0.16, 0.018 + length(previousRelative) * 0.001);
+	uint material = diffuseMaterialGuide(surface);
+	vec3 error = previousPosition - previousRelative;
+	if (previous.radianceCount.a == 0.0 || ((previous.guides.w ^ material) & DYNAMIC_DIFFUSE_GUIDE) != 0u
+			|| (dynamicSurface && (previous.guides.w != material || length(error) > min(0.09, 0.03 + length(previousRelative) * 0.002)))
+			|| dot(ng, unpackSnorm4x8(previous.guides.y).xyz) < (dynamicSurface ? 0.985 : 0.94)
+			|| dot(ns, unpackSnorm4x8(previous.guides.z).xyz) < 0.8
+			|| abs(dot(ng, error)) > tolerance)
+		return vec4(0);
+
+	samePixel = all(equal(hp, currentHalfPixel));
+	return previous.radianceCount;
+}
+
+void gatherDiffuse(ivec2 hp, ivec2 halfSize) {
+	ivec2 pixel = diffuseSamplePixel(hp, pt.frameIndex);
+	SurfacePixel surface = SurfacePixels(pt.surfacesAddr).pixels[pixelIndex(pixel, int(pt.resolution.x))];
+	DiffusePixel result = DiffusePixel(vec4(0), uvec4(0));
+	uint index = uint(pixelIndex(hp, halfSize.x));
+	uint stride = cacheStride(halfSize);
+	bool trainCache = worldCacheEnabled() && index % stride == pt.frameIndex % stride;
+	CacheEntry update = CacheEntry(ivec4(0), uvec4(0), vec4(0), 0u, 0u, 0u);
+	float depth = surface.directDepth.a;
+	if (depth > 0.0) {
+		vec3 ng = unpackSnorm4x8(surface.guides.x).xyz;
+		vec3 ns = normalize(unpackSnorm4x8(surface.guides.y).xyz);
+		vec3 relative = cameraDirection(pixel) * depth;
+		vec3 value = vec3(0);
+		uint budget = clamp(pt.renderOptions.z, 1u, 4u);
+		bool shadowed = pt_luminance(surface.directDepth.rgb) < 0.16;
+		uint samples = shadowed || (giDenoiseEnabled() && surface.diffuse.a == 0.0) ? budget : max(1u, budget / 2u);
+		if (maxc(surface.diffuse.rgb) <= 0.002) samples = 1u;
+		bool samePixel;
+		vec4 history = diffuseHistory(surface, relative, halfSize, hp, samePixel);
+		if (samples > 2u && giDenoiseEnabled() && history.a >= 16.0 && samePixel
+				&& dot(pt.previousCamera.xyz, pt.previousCamera.xyz) < 0.0004 && pt.frameIndex % 5u != 0u) {
+			samples = 2u;
+		}
+
+		for (uint j = 0u; j < samples; j++) {
+			vec3 wi = diffuseDirection(ns, uvec2(hp), j, samples);
+			if (dot(ng, wi) <= 0.0) continue;
+			float hitDistance;
+			CacheEntry candidate;
+			value += secondaryRadiance(pt.camPos.xyz + relative + ng * 0.002, wi,
+				diffuseHash((index + 271u * j) ^ diffuseHash(pt.frameIndex)), trainCache && j == 0u, true, true, candidate, hitDistance);
+			if (j == 0u) update = candidate;
+		}
+		value /= float(samples);
+		float count = min(history.a + 1.0, surface.diffuse.a == 0.0 ? 5.0 : (giDenoiseEnabled() ? 24.0 : 12.0));
+		result.radianceCount = vec4(mix(history.rgb, value, 1.0 / count), count);
+		result.guides = uvec4(floatBitsToUint(depth), surface.guides.xy, diffuseMaterialGuide(surface));
+	}
+	DiffusePixels(pt.currentGiAddr).pixels[index] = result;
+	if (trainCache) CacheEntries(pt.cacheUpdatesAddr).entries[index / stride] = update;
+}
+
+struct SpatialMoments {
+	vec3 sum;
+	float weight;
+	vec2 luma;
+	float peakLuma;
+	float peakWeight;
+	vec3 peak;
+	uint count;
+};
+
+void addSpatialSample(inout SpatialMoments stats, vec3 sampleValue, float weight) {
+	if (weight <= 0.0) return;
+	float y = max(pt_luminance(sampleValue), 0.0);
+	stats.sum += weight * sampleValue;
+	stats.weight += weight;
+	stats.luma += weight * vec2(y, y * y);
+	stats.count++;
+	if (y > stats.peakLuma) {
+		stats.peakLuma = y;
+		stats.peakWeight = weight;
+		stats.peak = sampleValue;
+	}
+}
+
+vec3 resolveSpatialSamples(SpatialMoments stats, float deviationLimit) {
+	if (stats.weight <= 0.0) return vec3(0);
+	float neighbors = stats.weight - stats.peakWeight;
+	if (giDenoiseEnabled() && stats.count >= 4u && neighbors >= 0.5 * stats.weight) {
+		float peak = stats.peakLuma;
+		vec2 moments = (stats.luma - stats.peakWeight * vec2(peak, peak * peak)) / neighbors;
+		float deviation = sqrt(max(moments.y - moments.x * moments.x, 0.0));
+		float limit = max(3.0 * moments.x + 0.003, moments.x + deviationLimit * deviation);
+		if (peak > limit) stats.sum -= stats.peakWeight * stats.peak * (1.0 - limit / peak);
+	}
+	return max(stats.sum / stats.weight, vec3(0));
+}
+
+vec3 resolveDiffuse(SurfacePixel surface, ivec2 pixel, ivec2 halfSize) {
+	float depth = surface.directDepth.a;
+	if (depth <= 0.0 || maxc(surface.diffuse.rgb) <= 0.0) return vec3(0);
+	vec3 ng = unpackSnorm4x8(surface.guides.x).xyz;
+	vec3 ns = unpackSnorm4x8(surface.guides.y).xyz;
+	vec3 position = cameraDirection(pixel) * depth;
+	SpatialMoments stats = SpatialMoments(vec3(0), 0.0, vec2(0), 0.0, 0.0, vec3(0), 0u);
+	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+		ivec2 hp = pixel / 2 + ivec2(x, y);
+		if (any(lessThan(hp, ivec2(0))) || any(greaterThanEqual(hp, halfSize))) continue;
+		DiffusePixel samplePixel = DiffusePixels(pt.currentGiAddr).pixels[pixelIndex(hp, halfSize.x)];
+		if (samplePixel.radianceCount.a == 0.0) continue;
+		if (((samplePixel.guides.w ^ diffuseMaterialGuide(surface)) & DYNAMIC_DIFFUSE_GUIDE) != 0u) continue;
+		vec3 sampleNg = unpackSnorm4x8(samplePixel.guides.y).xyz;
+		vec3 sampleNs = unpackSnorm4x8(samplePixel.guides.z).xyz;
+		if (dot(ng, sampleNg) < 0.8 || dot(ns, sampleNs) < 0.7) continue;
+		ivec2 sampleCoord = diffuseSamplePixel(hp, pt.frameIndex);
+		vec3 delta = cameraDirection(sampleCoord) * uintBitsToFloat(samplePixel.guides.x) - position;
+		float planeError = abs(dot(ng, delta));
+		float tolerance = min(0.25, 0.025 + depth * 0.0015);
+		if (planeError >= tolerance) continue;
+		vec2 pixelDelta = vec2(pixel - sampleCoord);
+		float w = (1.0 - planeError / tolerance) / (1.0 + dot(pixelDelta, pixelDelta));
+		vec3 sampleValue = giDenoiseEnabled()
+			? FilteredGi(pt.filteredDiffuseAddr).pixels[pixelIndex(hp, halfSize.x)].rgb : samplePixel.radianceCount.rgb;
+		addSpatialSample(stats, sampleValue, w);
+	}
+	return stats.weight > 0.0 ? surface.diffuse.rgb * stats.sum / stats.weight : vec3(0);
+}
+
+const float MIRROR_ROUGHNESS = 0.035;
+
+bool reflective(uvec4 guide, vec4 specular) {
+	return guide.x != 0u && maxc(specular.rgb) > 0.005
+		&& specular.a <= (maxc(specular.rgb) > 0.12 ? 0.85 : 0.60);
+}
+
+vec3 reflectionFresnel(vec3 f0, float cosine) {
+	return f0 + (1.0 - f0) * pow(1.0 - clamp(cosine, 0.0, 1.0), 5.0);
+}
+
+float reflectionG1(float cosine, float alpha) {
+	return (2.0 * cosine) / max(cosine + sqrt(alpha * alpha + (1.0 - alpha * alpha) * cosine * cosine), 1e-5);
+}
+
+vec3 traceSpecular(uvec4 guide, vec4 specular, vec3 viewRay, uint rng, bool mirror, out float hitDistance) {
+	hitDistance = 0.0;
+	vec3 ng = normalize(unpackSnorm4x8(guide.y).xyz);
+	vec3 ns = normalize(unpackSnorm4x8(guide.z).xyz);
+	vec3 wo = -viewRay;
+	float nv = dot(ns, wo);
+	if (nv <= 0.0) return vec3(0);
+	vec3 h = ns;
+	if (!mirror) {
+		float u = randomLight(rng), angle = 2.0 * PT_PI * randomLight(rng);
+		float cosine = sqrt((1.0 - u) / (1.0 + (specular.a * specular.a - 1.0) * u));
+		float sine = sqrt(max(0.0, 1.0 - cosine * cosine));
+		vec3 t = normalize(cross(abs(ns.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0), ns));
+		h = cosine * ns + sine * (cos(angle) * t + sin(angle) * cross(ns, t));
+	}
+	float vh = dot(wo, h);
+	vec3 wi = reflect(viewRay, h);
+	float nl = dot(ns, wi);
+	if (vh <= 0.0 || nl <= 0.0 || dot(ng, wi) <= 0.0) return vec3(0);
+	vec3 weight = reflectionFresnel(specular.rgb, vh);
+	if (!mirror) {
+
+		float pdfRatio = reflectionG1(nl, specular.a) * reflectionG1(nv, specular.a)
+			* vh / max(nv * dot(ns, h), 1e-5);
+		weight *= min(pdfRatio, 8.0);
+	}
+	vec3 origin = pt.camPos.xyz + viewRay * uintBitsToFloat(guide.x) + ng * 0.002;
+	CacheEntry ignored;
+	return weight * secondaryRadiance(origin, wi, rng, false, !mirror, false, ignored, hitDistance);
+}
+
+bool compatibleSpecularHit(float a, float b) {
+	if (min(a, b) <= 0.0) return a == b;
+	return abs(a - b) <= max(0.35, 0.25 * min(a, b));
+}
+
+void gatherSpecular(ivec2 hp, ivec2 halfSize) {
+	int index = pixelIndex(hp, halfSize.x);
+	ivec2 pixel = diffuseSamplePixel(hp, pt.frameIndex);
+	SurfacePixel surface = SurfacePixels(pt.surfacesAddr).pixels[pixelIndex(pixel, int(pt.resolution.x))];
+	uvec4 guide = surface.reflection;
+	vec4 material = unpackUnorm4x8(guide.w);
+	DiffusePixel result = DiffusePixel(vec4(0), uvec4(0));
+	if (reflective(guide, material) && material.a > MIRROR_ROUGHNESS) {
+		vec3 ray = cameraDirection(pixel);
+		float depth = uintBitsToFloat(guide.x);
+		float hitDistance;
+		vec3 value = traceSpecular(guide, material, ray, diffuseHash(uint(index) ^ diffuseHash(pt.frameIndex + 193u)),
+			false, hitDistance);
+		uint normal = guide.z & 0xFFFFFFu;
+		float count = 1.0;
+		if (pt.previousCamera.w > 0.0 && surface.diffuse.a > 0.0 && hitDistance >= 0.0) {
+			vec3 previousRelative = ray * depth + pt.previousCamera.xyz;
+			vec4 clip = pt.previousProjection * vec4(previousRelative, 1);
+			vec2 uv = clip.xy / max(clip.w, 1e-5) * 0.5 + 0.5;
+			if (clip.w > 0.0 && all(greaterThanEqual(uv, vec2(0))) && all(lessThan(uv, vec2(1)))) {
+				ivec2 prev = min(ivec2(uv * vec2(pt.resolution.xy)) / 2, halfSize - 1);
+				DiffusePixel old = DiffusePixels(pt.previousSpecularAddr).pixels[pixelIndex(prev, halfSize.x)];
+				float oldDistance = uintBitsToFloat(old.guides.w);
+				float previousDepth = length(previousRelative);
+				if (old.radianceCount.a > 0.0 && old.guides.y == normal && old.guides.z == guide.w
+						&& compatibleSpecularHit(hitDistance, oldDistance)
+						&& abs(previousDepth - uintBitsToFloat(old.guides.x)) < min(0.25, 0.035 + 0.004 * depth)) {
+					count = min(6.0, old.radianceCount.a + 1.0);
+					value = mix(old.radianceCount.rgb, value, 1.0 / count);
+				}
+			}
+		}
+		result = DiffusePixel(vec4(value, count), uvec4(guide.x, normal, guide.w, floatBitsToUint(hitDistance)));
+	}
+	DiffusePixels(pt.currentSpecularAddr).pixels[index] = result;
+}
+
+vec3 resolveSpecular(SurfacePixel surface, ivec2 pixel, ivec2 halfSize, inout vec3 base) {
+	uvec4 guide = surface.reflection;
+	vec4 material = unpackUnorm4x8(guide.w);
+	if (!reflective(guide, material)) return vec3(0);
+	vec3 ray = cameraDirection(pixel);
+	vec3 n = unpackSnorm4x8(guide.z).xyz;
+	float overlay = float(guide.y >> 24) / 255.0;
+	if ((guide.z >> 24) != 0u) base *= 1.0 - (1.0 - overlay) * reflectionFresnel(material.rgb, dot(n, -ray));
+	if (material.a <= MIRROR_ROUGHNESS) {
+		float distance;
+		uint seed = diffuseHash(uint(guide.x) ^ guide.y ^ guide.z);
+		return (1.0 - overlay) * traceSpecular(guide, material, ray, seed, true, distance);
+	}
+
+	float depth = uintBitsToFloat(guide.x);
+	DiffusePixels gathered = DiffusePixels(pt.currentSpecularAddr);
+	ivec2 center = pixel / 2;
+	DiffusePixel centerSample = gathered.pixels[pixelIndex(center, halfSize.x)];
+	bool hasCenter = centerSample.radianceCount.a > 0.0 && centerSample.guides.z == guide.w;
+	float centerDistance = uintBitsToFloat(centerSample.guides.w);
+	SpatialMoments stats = SpatialMoments(vec3(0), 0.0, vec2(0), 0.0, 0.0, vec3(0), 0u);
+	for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+		ivec2 hp = center + ivec2(x, y);
+		if (any(lessThan(hp, ivec2(0))) || any(greaterThanEqual(hp, halfSize))) continue;
+		DiffusePixel samplePixel = gathered.pixels[pixelIndex(hp, halfSize.x)];
+		if (samplePixel.radianceCount.a == 0.0 || samplePixel.guides.z != guide.w) continue;
+		if (dot(n, unpackSnorm4x8(samplePixel.guides.y).xyz) < 0.93) continue;
+		float sampleDepth = uintBitsToFloat(samplePixel.guides.x);
+		float tolerance = min(0.35, 0.05 + depth * 0.006);
+		if (abs(sampleDepth - depth) >= tolerance) continue;
+		float sampleDistance = uintBitsToFloat(samplePixel.guides.w);
+		if (hasCenter && any(notEqual(hp, center)) && !compatibleSpecularHit(centerDistance, sampleDistance)) continue;
+		vec2 delta = vec2(pixel - diffuseSamplePixel(hp, pt.frameIndex));
+		float weight = (1.0 - abs(sampleDepth - depth) / tolerance) / (1.0 + dot(delta, delta));
+		vec3 sampleValue = giDenoiseEnabled()
+			? FilteredGi(pt.filteredSpecularAddr).pixels[pixelIndex(hp, halfSize.x)].rgb : samplePixel.radianceCount.rgb;
+		addSpatialSample(stats, sampleValue, weight);
+	}
+	return stats.weight > 0.0 ? (1.0 - overlay) * stats.sum / stats.weight : vec3(0);
+}
+
+void filterGi(ivec2 hp, ivec2 size, bool specular) {
+	uint64_t source = specular ? pt.currentSpecularAddr : pt.currentGiAddr;
+	uint64_t target = specular ? pt.filteredSpecularAddr : pt.filteredDiffuseAddr;
+	int index = pixelIndex(hp, size.x);
+	DiffusePixels history = DiffusePixels(source);
+	DiffusePixel center = history.pixels[index];
+	vec3 filtered = center.radianceCount.rgb;
+	if (center.radianceCount.a > 0.0) {
+		vec3 normal = normalize(unpackSnorm4x8(center.guides.y).xyz);
+		float depth = uintBitsToFloat(center.guides.x);
+		vec3 position = cameraDirection(diffuseSamplePixel(hp, pt.frameIndex)) * depth;
+		float hitDistance = uintBitsToFloat(center.guides.w);
+		float tolerance = min(0.18, 0.018 + depth * 0.001);
+		SpatialMoments stats = SpatialMoments(vec3(0), 0.0, vec2(0), 0.0, 0.0, vec3(0), 0u);
+		addSpatialSample(stats, filtered, 1.0);
+		bool wide = !specular && (center.radianceCount.a <= 5.0 || depth > 24.0 || pt_luminance(filtered) < 0.1);
+		int radius = wide ? 3 : 2;
+		for (int y = -radius; y <= radius; y++) for (int x = -radius; x <= radius; x++) {
+			if (x == 0 && y == 0) continue;
+			ivec2 q = hp + ivec2(x, y);
+			if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+			DiffusePixel tap = history.pixels[pixelIndex(q, size.x)];
+			if (tap.radianceCount.a <= 0.0) continue;
+			float normalMatch = dot(normal, unpackSnorm4x8(tap.guides.y).xyz);
+			if (normalMatch < (specular ? 0.94 : 0.85)) continue;
+			if (specular && (tap.guides.z != center.guides.z
+					|| !compatibleSpecularHit(hitDistance, uintBitsToFloat(tap.guides.w)))) continue;
+			if (!specular && dot(unpackSnorm4x8(center.guides.z).xyz, unpackSnorm4x8(tap.guides.z).xyz) < 0.75) continue;
+			if (!specular && ((center.guides.w ^ tap.guides.w) & DYNAMIC_DIFFUSE_GUIDE) != 0u) continue;
+			vec3 delta = cameraDirection(diffuseSamplePixel(q, pt.frameIndex)) * uintBitsToFloat(tap.guides.x) - position;
+			float planeError = abs(dot(normal, delta));
+			if (planeError >= tolerance) continue;
+			float radial = float(x * x + y * y);
+			float weight = normalMatch * (1.0 - planeError / tolerance) / (1.0 + (wide ? 0.32 : 0.55) * radial);
+			addSpatialSample(stats, tap.radianceCount.rgb, weight);
+		}
+		filtered = resolveSpatialSamples(stats, specular ? 4.0 : 2.5);
+	}
+	FilteredGi(target).pixels[index] = vec4(filtered, 0);
+}
+
+void resolveOutput(ivec2 pixel, vec3 radiance) {
+	pt_hdrInput = radiance;
+	vec3 sdr = ptToneMapping ? pt_tonemap(radiance) : pt_linear_to_srgb(clamp(radiance, 0.0, 1.0));
+	uint noise = diffuseHash(uint(pixelIndex(pixel, int(pt.resolution.x))));
+	float dither = (float(noise >> 8u) * (1.0 / 16777216.0) - 0.5) / 255.0;
+	imageStore(pt_output, pixel, vec4(clamp(sdr + dither, 0.0, 1.0), 1.0));
+	if (pt.resolution.z != 0u) {
+		vec3 coord = pt_lut_coord(pt_hdrInput, vec3(textureSize(pt_hdr_lut, 0)));
+		imageStore(pt_precise_output, pixel, vec4(ptToneMapping
+			? textureLod(pt_hdr_lut, coord, 0.0).rgb : max(radiance, vec3(0)), 1.0));
+	} else {
+		imageStore(pt_precise_output, pixel, vec4(sdr, 1.0));
+	}
+}
+
+void writeRayReconstruction(ivec2 pixel, SurfacePixel surface) {
+	vec3 direction = cameraDirection(pixel);
+	float depth = surface.directDepth.a;
+	vec3 normal = unpackSnorm4x8(surface.guides.y).xyz;
+	vec3 geom = unpackSnorm4x8(surface.guides.x).xyz;
+	vec4 spec = unpackUnorm4x8(surface.reflection.w);
+	vec3 radiance = surface.directDepth.rgb;
+	uint seed = diffuseHash(uint(pixelIndex(pixel, int(pt.resolution.x))) ^ diffuseHash(pt.frameIndex));
+	if (depth > 0.0 && (pt.resolution.w & 8u) != 0u && maxc(surface.diffuse.rgb) > 0.0) {
+		vec3 wi = diffuseDirection(normal, uvec2(pixel), 0u, 1u);
+		if (dot(geom, wi) > 0.0) {
+			CacheEntry ignored;
+			float hitDistance;
+			vec3 origin = pt.camPos.xyz + direction * depth + geom * 0.002;
+			radiance += surface.diffuse.rgb * secondaryRadiance(origin, wi, seed, false, false, true, ignored, hitDistance);
+		}
+	}
+	float specDistance = 0.0;
+	if ((pt.resolution.w & 4u) != 0u && reflective(surface.reflection, spec)) {
+		float overlay = float(surface.reflection.y >> 24) / 255.0;
+		if ((surface.reflection.z >> 24) != 0u) {
+			vec3 reflectionNormal = unpackSnorm4x8(surface.reflection.z).xyz;
+			radiance *= 1.0 - (1.0 - overlay) * reflectionFresnel(spec.rgb, dot(reflectionNormal, -direction));
+		}
+		radiance += (1.0 - overlay) * traceSpecular(surface.reflection, spec, direction, seed,
+			spec.a <= MIRROR_ROUGHNESS, specDistance);
+	}
+	float viewDepth = depth > 0.0 ? depth : 8192.0;
+	vec3 cameraForward = cameraDirection(ivec2(pt.resolution.xy) / 2);
+	vec2 motion = vec2(0);
+	if (pt.previousCamera.w > 0.0) {
+		vec3 pos = direction * viewDepth + (depth > 0.0 ? pt.previousCamera.xyz : vec3(0));
+		vec4 previous = pt.previousProjection * vec4(pos, 1.0);
+		if (previous.w > 0.0) {
+			vec2 previousPixel = (previous.xy / previous.w * 0.5 + 0.5) * vec2(pt.resolution.xy);
+			motion = clamp(previousPixel - (vec2(pixel) + 0.5), vec2(-16384), vec2(16384));
+		}
+	}
+	imageStore(rrColor, pixel, vec4(applyWaterVolume(radiance, surface.guides.w), 1.0));
+	imageStore(rrDiffuse, pixel, vec4(surface.diffuse.rgb, 1.0));
+	imageStore(rrSpecular, pixel, vec4(spec.rgb, 1.0));
+	imageStore(rrNormals, pixel, vec4(depth > 0.0 ? normal : -direction, depth > 0.0 ? spec.a : 1.0));
+	imageStore(rrDepth, pixel, vec4(max(0.001, viewDepth * dot(cameraForward, direction))));
+	imageStore(rrMotion, pixel, vec4(motion, 0.0, 0.0));
+	imageStore(rrSpecularDistance, pixel, vec4(abs(specDistance)));
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(pt.resolution.xy);
+	ivec2 halfSize = (size + 1) / 2;
+	if (tracePass == 4) {
+		updateWorldCache(uint(pixel.x) + CACHE_UPDATE_WIDTH * uint(pixel.y), halfSize);
+		return;
+	}
+	if (tracePass == 6 || tracePass == 7) {
+		if (all(lessThan(pixel, halfSize))) filterGi(pixel, halfSize, tracePass == 7);
+		return;
+	}
+	if (tracePass == 1 || tracePass == 5) {
+		if (all(lessThan(pixel, halfSize))) {
+			if (tracePass == 1) gatherDiffuse(pixel, halfSize);
+			else gatherSpecular(pixel, halfSize);
+		}
+		return;
+	}
+	if (any(greaterThanEqual(pixel, size))) return;
+	if (tracePass == 9) {
+		resolveOutput(pixel, max(imageLoad(rrOutput, pixel).rgb, vec3(0)));
+		return;
+	}
+	int index = pixelIndex(pixel, size.x);
+	if (tracePass == 8) {
+		writeRayReconstruction(pixel, SurfacePixels(pt.surfacesAddr).pixels[index]);
+		return;
+	}
+	if (tracePass == 2) {
+		SurfacePixel surface = SurfacePixels(pt.surfacesAddr).pixels[index];
+		vec3 radiance = surface.directDepth.rgb;
+		vec3 diffuse = vec3(0);
+		if ((pt.resolution.w & 8u) != 0u) diffuse = resolveDiffuse(surface, pixel, halfSize);
+		if (pt.underwater != 0u) {
+
+			float signal = maxc(radiance + diffuse) * maxc(waterTransmission(uintBitsToFloat(surface.guides.w)));
+			diffuse *= smoothstep(0.001, 0.004, signal);
+		}
+		radiance += diffuse;
+		vec3 specular = vec3(0);
+		if ((pt.resolution.w & 4u) != 0u) specular = resolveSpecular(surface, pixel, halfSize, radiance);
+		resolveOutput(pixel, applyWaterVolume(radiance + specular, surface.guides.w));
+		return;
+	}
+	vec3 direction = cameraDirection(pixel);
+	float angle = length(cameraDirection(pixel + ivec2(0, 1)) - direction);
+	SurfacePixel surface = traceScene(pt.camPos.xyz, direction, angle);
+	if (tracePass == 0) SurfacePixels(pt.surfacesAddr).pixels[index] = surface;
+	else resolveOutput(pixel, applyWaterVolume(surface.directDepth.rgb, surface.guides.w));
+}

@@ -1,0 +1,45 @@
+plugins {
+	id 'net.fabricmc.fabric-loom'
+}
+
+version = '0.1.0'
+group = 'dev.agentbridge'
+
+base {
+	archivesName = 'agent-bridge'
+}
+
+loom {
+	mods {
+		"agentbridge" {
+			sourceSet sourceSets.main
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${rootProject.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${rootProject.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${rootProject.fabric_api_version}"
+}
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+	it.options.encoding = 'UTF-8'
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+// The bridge is launched through the root project's dev client; don't start a second game from here.
+tasks.matching { it.name.startsWith('run') }.configureEach { enabled = false }

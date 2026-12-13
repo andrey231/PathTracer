@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.24)
+project(pathtracer_rr_probe LANGUAGES CXX)
+
+find_package(Vulkan REQUIRED)
+set(NGX_SDK_ROOT "" CACHE PATH "NVIDIA DLSS SDK checkout")
+find_path(NGX_INCLUDE_DIR nvsdk_ngx_helpers_dlssd_vk.h HINTS "${NGX_SDK_ROOT}/include" REQUIRED)
+find_library(NGX_LIBRARY nvsdk_ngx_d HINTS "${NGX_SDK_ROOT}/lib/Windows_x86_64/x64" REQUIRED)
+
+add_executable(rr_probe rr_probe.cpp)
+add_library(pathtracer_rr SHARED rr_bridge.cpp)
+foreach(target rr_probe pathtracer_rr)
+    target_compile_features("${target}" PRIVATE cxx_std_17)
+    target_include_directories("${target}" PRIVATE "${NGX_INCLUDE_DIR}")
+    target_link_libraries("${target}" PRIVATE "${NGX_LIBRARY}" Vulkan::Vulkan)
+endforeach()

@@ -1,0 +1,14 @@
+{
+  "api_version": 1,
+  "name": "Path Tracer Default",
+  "version": "0.1.0",
+  "description": "Reference pack: LabPBR materials, GGX + Lambert, direct sun/moon/block light with hard shadows.",
+  "entry_points": {
+    "material": "shaders/material.glsl",
+    "brdf": "shaders/brdf.glsl",
+    "sky": "shaders/sky.glsl",
+    "lights": "shaders/lights.glsl",
+    "tonemap": "shaders/tonemap.glsl"
+  },
+  "options_file": "options.glsl"
+}

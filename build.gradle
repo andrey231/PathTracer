@@ -1,0 +1,96 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+}
+
+base {
+	archivesName = 'pathtracer'
+}
+
+loom {
+	mods {
+		"pathtracer" {
+			sourceSet sourceSets.main
+		}
+	}
+
+	runs {
+		client {
+			programArgs '--graphicsBackend', 'vulkan'
+			// Straight into a world: -Ppathtracer.world="New World"
+			if (project.findProperty('pathtracer.world')) {
+				programArgs '--quickPlaySingleplayer', project.findProperty('pathtracer.world').toString()
+			}
+			// Vulkan validation layers from the Vulkan SDK: -Ppathtracer.validation=true
+			// GC diagnostics: -Ppathtracer.gclog=true writes run/gc.log; -Ppathtracer.zgc=true switches to generational ZGC
+			if (project.findProperty('pathtracer.gclog') == 'true') vmArg '-Xlog:gc:file=gc.log:time,uptime'
+			if (project.findProperty('pathtracer.zgc') == 'true') vmArg '-XX:+UseZGC'
+			// GPU-assisted validation (out-of-bounds buffer device address accesses etc.); implies validation
+			if (project.findProperty('pathtracer.gpuav') == 'true') {
+				programArgs '--vulkanValidation'
+				environmentVariable 'VK_KHRONOS_VALIDATION_GPUAV_ENABLE', 'true'
+			}
+			if (project.findProperty('pathtracer.debug')) environmentVariable 'PATHTRACER_DEBUG', project.findProperty('pathtracer.debug').toString()
+			if (project.findProperty('pathtracer.profilePasses') == 'true') vmArg '-Dpathtracer.profilePasses=true'
+			if (project.findProperty('pathtracer.validation') == 'true') {
+				programArgs '--vulkanValidation'
+			}
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	// LWJGL (vulkan, vma, shaderc) comes with Minecraft itself (Я1).
+
+	// Agent Bridge: test interface for AI agents, dev client only (not shipped with the mod).
+	localRuntime project(':agent-bridge')
+	// optional: registers path tracer probes in the bridge when it is present
+	compileOnly project(':agent-bridge')
+}
+
+tasks.named('jar') {
+	exclude 'dev/pathtracer/tools/**', 'dev/pathtracer/mc/compat/AgentBridgeProbes*.class'
+	from('docs/RELEASE.md') {
+		into 'META-INF'
+	}
+}
+
+processResources {
+	def version = project.version
+	inputs.property "version", version
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+	it.options.encoding = 'UTF-8'
+}
+
+java {
+	withSourcesJar()
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+// Standalone check of the Vulkan/RT environment through Minecraft's own LWJGL:
+//   gradlew vkProbe
+tasks.register('vkProbe', JavaExec) {
+	group = 'verification'
+	description = 'Checks that an NVIDIA RTX device with the required ray tracing extensions is available.'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.pathtracer.tools.VkProbe'
+	jvmArgs '--enable-native-access=ALL-UNNAMED'
+}
+
+// Compiles a shader pack outside the game: gradlew packCheck [--args="path/to/pack"]
+tasks.register('packCheck', JavaExec) {
+	group = 'verification'
+	description = 'Compiles the built-in (or given) shader pack with the same code path as the mod.'
+	classpath = sourceSets.main.runtimeClasspath
+	mainClass = 'dev.pathtracer.tools.PackCheck'
+	jvmArgs '--enable-native-access=ALL-UNNAMED'
+}

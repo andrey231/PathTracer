@@ -1,0 +1,68 @@
+#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D gameColor;
+layout(set = 0, binding = 1) uniform sampler2D sdrWorld;
+layout(set = 0, binding = 2) uniform sampler2D preciseWorld;
+layout(set = 0, binding = 3, rgba16f) writeonly uniform image2D displayColor;
+layout(push_constant) uniform Present {
+	uint hasTracedWorld;
+	float sdrWhite;
+	float hdrPeak;
+	uint colorMode;
+	uint vignetteTint;
+} present;
+
+vec3 decodeSrgb(vec3 rgb) {
+	return mix(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3(2.4)), greaterThan(rgb, vec3(0.04045)));
+}
+
+float outputDither(ivec2 pixel) {
+	uint x = uint(pixel.y * imageSize(displayColor).x + pixel.x);
+	x ^= x >> 16;
+	x *= 0x7feb352du;
+	x ^= x >> 15;
+	x *= 0x846ca68bu;
+	x ^= x >> 16;
+	return (float(x >> 8u) * (1.0 / 16777216.0) - 0.5) / 255.0;
+}
+
+vec3 vignetteTransmission(ivec2 pixel) {
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(imageSize(displayColor));
+	float radius = max(0.0, length(uv * 2.0 - 1.0) - 0.25);
+	float opacity = radius * radius * (0.7715 - radius * (0.0274 + radius * 0.1050));
+	return 1.0 - clamp(opacity, 0.0, 1.0) * unpackUnorm4x8(present.vignetteTint).bgr;
+}
+
+void main() {
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (any(greaterThanEqual(pixel, imageSize(displayColor)))) return;
+	vec3 composed = texelFetch(gameColor, pixel, 0).rgb;
+	bool hdr = present.colorMode == 1u;
+	vec3 color = hdr ? decodeSrgb(composed) * present.sdrWhite : composed;
+	if (present.hasTracedWorld != 0u) {
+		vec3 original = texelFetch(sdrWorld, pixel, 0).rgb;
+		vec3 difference = abs(composed - original);
+		float delta = max(difference.r, max(difference.g, difference.b));
+		float visibility = 1.0 - smoothstep(0.5 / 255.0, 3.5 / 255.0, delta);
+		if (visibility > 0.0) {
+			vec3 world = texelFetch(preciseWorld, pixel, 0).rgb;
+			vec3 vignette = vignetteTransmission(pixel);
+			if (hdr) {
+				const vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+				float hdrY = dot(world, luminance);
+				float knee = mix(present.sdrWhite, present.hdrPeak, 0.65);
+				float shoulder = max(present.hdrPeak - knee, 1e-5);
+				if (hdrY > knee) {
+					float displayY = present.hdrPeak - shoulder * exp(-(hdrY - knee) / shoulder);
+					world *= displayY / hdrY;
+				}
+				world *= pow(vignette, vec3(2.2));
+			} else {
+				world = clamp(world * vignette + outputDither(pixel), 0.0, 1.0);
+			}
+			color = mix(color, world, visibility);
+		}
+	}
+	if (present.colorMode == 2u) color = decodeSrgb(color);
+	imageStore(displayColor, pixel, vec4(color, 1.0));
+}
