@@ -251,6 +251,12 @@ public final class TraceRenderer implements AutoCloseable {
 			}
 		}
 
+		if (indirect) {
+			cameraHistory.commit(f, lights.publishedLightRevision());
+		} else {
+			resetHistory();
+		}
+
 		frameIndex++;
 		return true;
 	}
