@@ -32,15 +32,6 @@ public final class PathTracerClient implements ClientModInitializer {
 		ClientTickEvents.END_CLIENT_TICK.register(client -> PathTracer.get().warmStartupRenderer(client));
 		ClientLifecycleEvents.CLIENT_STOPPING.register(client -> PathTracer.get().shutdown());
 
-		FabricLoader loader = FabricLoader.getInstance();
-		if (loader.isDevelopmentEnvironment() && loader.isModLoaded("agentbridge")) {
-			try {
-				Class.forName("dev.pathtracer.mc.compat.AgentBridgeProbes").getMethod("register").invoke(null);
-			} catch (ReflectiveOperationException e) {
-				LOGGER.warn("Agent Bridge probes unavailable", e);
-			}
-		}
-
 		LOGGER.info("[{}] client initialized (F7 toggle, F8 reload shader pack)", MOD_ID);
 	}
 }

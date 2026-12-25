@@ -1,0 +1,73 @@
+def api = layout.projectDirectory.file('src/main/resources/assets/pathtracer/shaders/pt/api.glsl')
+def generated = layout.buildDirectory.dir('generated/sources/frameUniforms/java')
+
+def generateFrameUniforms = tasks.register('generateFrameUniforms') {
+	inputs.file(api)
+	outputs.dir(generated)
+	doLast {
+		def source = api.asFile.getText('UTF-8')
+		def block = source =~ /(?s)layout\([^)]*\bscalar\)\s+uniform\s+PtFrameUBO\s*\{([^}]*)\}\s*pt;/
+		if (!block.find()) throw new GradleException('Expected scalar PtFrameUBO in pt/api.glsl')
+
+		def types = [
+			mat4: ['Matrix4fc', 16, 4], vec4: ['float', 4, 4], vec2: ['float', 2, 4],
+			ivec4: ['int', 4, 4], uvec4: ['int', 4, 4], float: ['float', 1, 4],
+			uint: ['int', 1, 4], uint64_t: ['long', 1, 8]
+		]
+		def methods = new StringBuilder()
+		def fields = []
+		int offset = 0
+		int alignment = 1
+		block.group(1).readLines().each { raw ->
+			def line = raw.replaceFirst('//.*', '').trim()
+			if (line.empty) return
+			def field = line =~ /^(\w+)\s+(\w+);$/
+			if (!field.matches() || !types.containsKey(field.group(1))) {
+				throw new GradleException("Unsupported PtFrameUBO field: $line")
+			}
+			def name = field.group(2)
+			def (type, count, bytes) = types[field.group(1)]
+			alignment = Math.max(alignment, bytes)
+			offset = (offset + bytes - 1) & -bytes
+			fields.add("Map.entry(\"$name\", $offset)")
+			def args = count == 16 ? ['value'] : ['x', 'y', 'z', 'w'].take(count)
+			def params = args.collect { "$type $it" }.join(', ')
+			methods << "\n\tvoid $name($params) {\n"
+			if (count == 16) {
+				methods << "\t\tvalue.getToAddress(address + $offset);\n"
+			} else {
+				args.eachWithIndex { arg, index ->
+					methods << "\t\tMemoryUtil.memPut${type.capitalize()}(address + ${offset + index * bytes}, $arg);\n"
+				}
+			}
+			methods << "\t}\n"
+			offset += count * bytes
+		}
+		int size = (offset + alignment - 1) & -alignment
+		def file = generated.get().file('dev/pathtracer/core/render/FrameUniforms.java').asFile
+		file.parentFile.mkdirs()
+		file.setText("""package dev.pathtracer.core.render;
+
+import org.joml.Matrix4fc;
+import org.lwjgl.system.MemoryUtil;
+
+import java.util.Map;
+
+public final class FrameUniforms {
+	public static final int BYTES = $size;
+	private final long address;
+
+	FrameUniforms(long address) {
+		this.address = address;
+	}
+
+	public static Map<String, Integer> offsets() {
+		return Map.ofEntries(
+				${fields.join(',\n\t\t\t\t')});
+	}
+${methods}}
+""", 'UTF-8')
+	}
+}
+
+sourceSets.main.java.srcDir(generateFrameUniforms)

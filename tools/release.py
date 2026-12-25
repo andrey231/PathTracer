@@ -12,9 +12,9 @@ props = dict(line.split("=", 1) for line in (root / "gradle.properties").read_te
 version = props["version"]
 pack = json.loads((root / "VOLT/pack.json").read_text(encoding="utf-8"))
 volt = root / "VOLT/dist" / f"VOLT-{pack['version']}.zip"
-jar = root / "build/libs" / f"pathtracer-{version}.jar"
+jar = root / "build/libs" / f"LuxelWave-{version}.jar"
 docs = root / "docs/RELEASE.md"
-out = root / "build/public" / version
+out = root / "build/public/LuxelWave" / version
 gradle = str(root / ("gradlew.bat" if os.name == "nt" else "gradlew"))
 
 
@@ -32,6 +32,8 @@ def check(path, required, prefixes):
             manifest = json.loads(archive.read("fabric.mod.json"))
             if manifest["version"] != version or manifest["environment"] != "client":
                 raise ValueError("Invalid Fabric metadata")
+            if manifest["id"] != "pathtracer" or manifest["name"] != "LuxelWave":
+                raise ValueError("Unexpected Fabric ID or display name")
             archive.read(manifest["icon"])
             for mode in ("srgb", "scrgb"):
                 archive.read(f"assets/pathtracer/luts/aces2-{mode}.rgba16f.gz")
@@ -48,15 +50,16 @@ def main():
           ("META-INF/", "fabric.mod.json", "pathtracer.mixins.json", "assets/pathtracer/",
            "dev/pathtracer/core/", "dev/pathtracer/mc/"))
     with ZipFile(jar) as archive:
-        if any("agentbridge" in name.lower() for name in archive.namelist()):
-            raise ValueError("Agent Bridge detected")
-    check(volt, {"pack.json", "pack.png", pack["options_file"], *pack["entry_points"].values()},
+        if any(name.startswith("dev/pathtracer/mc/compat/") and "Probes" in name for name in archive.namelist()):
+            raise ValueError("Unexpected test probes in release")
+    shaders = {p.relative_to(root / "VOLT").as_posix() for p in (root / "VOLT/shaders").rglob("*.glsl")}
+    check(volt, {"pack.json", "pack.png", pack["options_file"], *pack["entry_points"].values(), *shaders},
           ("pack.json", "pack.png", "options.glsl", "shaders/"))
     install = docs.read_text(encoding="utf-8-sig")
     if jar.name not in install or volt.name not in install:
         raise ValueError("Update docs/RELEASE.md before publishing")
     out.mkdir(parents=True, exist_ok=True)
-    bundle = out / f"PathTracer-{version}-MC{props['minecraft_version']}-VOLT.zip"
+    bundle = out / f"LuxelWave-{version}-MC{props['minecraft_version']}-VOLT.zip"
     with ZipFile(bundle, "w") as archive:
         for folder, source in [("mods/", jar), ("shaderpacks/pathtracer/", volt), ("", docs)]:
             shutil.copyfile(source, out / source.name)

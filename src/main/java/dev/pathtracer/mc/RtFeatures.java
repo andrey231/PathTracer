@@ -28,7 +28,7 @@ public final class RtFeatures {
 	private static final VulkanPNextStruct AS_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceAccelerationStructureFeaturesKHR.class);
 	private static final VulkanPNextStruct RQ_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceRayQueryFeaturesKHR.class);
 
-	public static final FeatureSet RAY_RECONSTRUCTION = new FeatureSet("Path Tracer: NGX Ray Reconstruction",
+	public static final FeatureSet RAY_RECONSTRUCTION = new FeatureSet("LuxelWave: NGX Ray Reconstruction",
 			Set.of("VK_NVX_binary_import", "VK_NVX_image_view_handle", "VK_KHR_buffer_device_address", "VK_KHR_push_descriptor"),
 			Set.of(new VulkanFeature(VulkanFeatureSets.VK12_FEATURES_STRUCT, "bufferDeviceAddress"),
 					new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderStorageImageReadWithoutFormat"),
@@ -41,7 +41,7 @@ public final class RtFeatures {
 			});
 
 	public static final FeatureSet RAY_TRACING = new FeatureSet(
-			"Path Tracer: ray query",
+			"LuxelWave: ray query",
 			withMemoryBudget(),
 			Set.of(
 					new VulkanFeature(AS_FEATURES, "accelerationStructure"),

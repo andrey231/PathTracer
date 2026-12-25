@@ -43,7 +43,7 @@ public final class NgxRayReconstruction implements AutoCloseable {
 			"GBuffer.MaterialId", "GBuffer.Attrib.8", "GBuffer.Attrib.9", "GBuffer.SpecularMvec",
 			"GBuffer.Attrib.11", "GBuffer.Attrib.12", "GBuffer.Attrib.13", "GBuffer.Attrib.14", "GBuffer.Attrib.15",
 			"GBuffer.Emissive", "MotionVectors3D", "IsParticleMask", "AnimatedTextureMask", "DepthHighRes",
-			"Position.ViewSpace", "RayTracingHitDistance", "WorldToViewMatrix", "ViewToClipMatrix",
+			"Position.ViewSpace", "RayTracingHitDistance",
 			"DLSSD.Alpha", "DLSSD.OutputAlpha", "DLSSD.ReflectedAlbedo", "DLSSD.ColorBeforeParticles",
 			"DLSSD.ColorAfterParticles", "DLSSD.ColorBeforeTransparency", "DLSSD.ColorAfterTransparency",
 			"DLSSD.ColorBeforeFog", "DLSSD.ColorAfterFog", "DLSSD.ScreenSpaceSubsurfaceScatteringGuide",
@@ -106,12 +106,15 @@ public final class NgxRayReconstruction implements AutoCloseable {
 	private final VkCtx ctx;
 	private final Arena library = Arena.ofShared();
 	private final Map<String, MemorySegment> names = new HashMap<>();
+	private final MemorySegment worldToView = library.allocate(64, 16);
+	private final MemorySegment viewToClip = library.allocate(64, 16);
 	private final MemorySegment resources = library.allocate(Ngx.RESOURCE_VK, FORMATS.length);
 	final Img[] textures = new Img[FORMATS.length];
 	private Ngx ngx;
 	private MemorySegment parameters, feature;
 	private boolean initialized;
-	private int width, height;
+	private int width, height, outputWidth, outputHeight;
+	private DlssMode mode;
 
 	public static boolean requested() {
 		try {
@@ -192,8 +195,8 @@ public final class NgxRayReconstruction implements AutoCloseable {
 		}
 	}
 
-	boolean prepare(VkCommandBuffer cb, int w, int h) throws Throwable {
-		if (width == w && height == h) return false;
+	boolean prepare(VkCommandBuffer cb, int w, int h, int outW, int outH, DlssMode mode) throws Throwable {
+		if (width == w && height == h && outputWidth == outW && outputHeight == outH && this.mode == mode) return false;
 		if (width != 0) {
 			Vk.check(vkDeviceWaitIdle(ctx.device), "wait for old NGX frame size");
 			if (feature != null) {
@@ -202,9 +205,10 @@ public final class NgxRayReconstruction implements AutoCloseable {
 			}
 		}
 		releaseImages();
-		create(w, h, cb.address());
+		create(w, h, outW, outH, mode, cb.address());
 		for (int i = 0; i < textures.length; i++) {
-			Img image = textures[i] = new Img(ctx, w, h, FORMATS[i],
+			boolean output = i == FORMATS.length - 1;
+			Img image = textures[i] = new Img(ctx, output ? outW : w, output ? outH : h, FORMATS[i],
 					VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
 			image.toGeneral(cb);
 			MemorySegment resource = resources.asSlice((long) i * RESOURCE_SIZE);
@@ -216,24 +220,27 @@ public final class NgxRayReconstruction implements AutoCloseable {
 			resource.set(JAVA_INT, RES_LAYER, 0);
 			resource.set(JAVA_INT, RES_LAYER_COUNT, 1);
 			resource.set(JAVA_INT, RES_FORMAT, FORMATS[i]);
-			resource.set(JAVA_INT, RES_WIDTH, w);
-			resource.set(JAVA_INT, RES_HEIGHT, h);
+			resource.set(JAVA_INT, RES_WIDTH, image.width);
+			resource.set(JAVA_INT, RES_HEIGHT, image.height);
 			resource.set(JAVA_INT, RES_TYPE, 0);
-			resource.set(ValueLayout.JAVA_BOOLEAN, RES_READ_WRITE, i == FORMATS.length - 1);
+			resource.set(ValueLayout.JAVA_BOOLEAN, RES_READ_WRITE, output);
 		}
 		width = w;
 		height = h;
+		outputWidth = outW;
+		outputHeight = outH;
+		this.mode = mode;
 		return true;
 	}
 
-	private void create(int w, int h, long commandBuffer) throws Throwable {
+	private void create(int w, int h, int outW, int outH, DlssMode mode, long commandBuffer) throws Throwable {
 		ngx.setUi(parameters, name("CreationNodeMask"), 1);
 		ngx.setUi(parameters, name("VisibilityNodeMask"), 1);
 		ngx.setUi(parameters, name("Width"), w);
 		ngx.setUi(parameters, name("Height"), h);
-		ngx.setUi(parameters, name("OutWidth"), w);
-		ngx.setUi(parameters, name("OutHeight"), h);
-		ngx.setI(parameters, name("PerfQualityValue"), Ngx.QUALITY_DLAA);
+		ngx.setUi(parameters, name("OutWidth"), outW);
+		ngx.setUi(parameters, name("OutHeight"), outH);
+		ngx.setI(parameters, name("PerfQualityValue"), mode.quality);
 		ngx.setI(parameters, name("DLSS.Feature.Create.Flags"), Ngx.FLAGS_HDR_MV_LOWRES_AUTO_EXPOSURE);
 		ngx.setI(parameters, name("DLSS.Enable.Output.Subrects"), 0);
 		ngx.setI(parameters, name("DLSS.Denoise.Mode"), Ngx.DENOISE_DL_UNIFIED);
@@ -243,7 +250,12 @@ public final class NgxRayReconstruction implements AutoCloseable {
 		feature = ngx.createdFeature();
 	}
 
-	void record(VkCommandBuffer cb, boolean reset, float deltaMs) throws Throwable {
+	void record(VkCommandBuffer cb, FrameParams frame, boolean reset, float deltaMs,
+			float sampleOffsetX, float sampleOffsetY) throws Throwable {
+		frame.worldToView.getToAddress(worldToView.address());
+		frame.viewToClip.getToAddress(viewToClip.address());
+		ngx.setVoid(parameters, name("WorldToViewMatrix"), worldToView);
+		ngx.setVoid(parameters, name("ViewToClipMatrix"), viewToClip);
 		ngx.setVoid(parameters, name("Color"), resourcePointer(0));
 		ngx.setVoid(parameters, name("DLSS.Input.DiffuseAlbedo"), resourcePointer(1));
 		ngx.setVoid(parameters, name("DLSS.Input.SpecularAlbedo"), resourcePointer(2));
@@ -255,8 +267,8 @@ public final class NgxRayReconstruction implements AutoCloseable {
 		ngx.setVoid(parameters, name("Output"), resourcePointer(7));
 		for (String unused : UNUSED_RESOURCES) ngx.setVoid(parameters, name(unused), MemorySegment.NULL);
 		for (String zero : ZERO_DIMENSIONS) ngx.setUi(parameters, name(zero), 0);
-		ngx.setF(parameters, name("Jitter.Offset.X"), 0.0f);
-		ngx.setF(parameters, name("Jitter.Offset.Y"), 0.0f);
+		ngx.setF(parameters, name("Jitter.Offset.X"), -sampleOffsetX);
+		ngx.setF(parameters, name("Jitter.Offset.Y"), -sampleOffsetY);
 		ngx.setI(parameters, name("Reset"), reset ? 1 : 0);
 		ngx.setF(parameters, name("MV.Scale.X"), 1.0f);
 		ngx.setF(parameters, name("MV.Scale.Y"), 1.0f);

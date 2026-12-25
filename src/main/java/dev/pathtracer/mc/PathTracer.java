@@ -3,16 +3,12 @@ package dev.pathtracer.mc;
 import com.mojang.blaze3d.platform.InputConstants;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.device.GpuDevice;
-import com.mojang.renderpearl.api.textures.GpuTexture;
 import com.mojang.renderpearl.backend.api.GpuDeviceBackend;
 import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
-import com.mojang.renderpearl.backend.vulkan.VulkanConst;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
-import com.mojang.renderpearl.backend.vulkan.VulkanGpuTexture;
-import com.mojang.renderpearl.backend.vulkan.VulkanGpuTextureView;
 import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 import dev.pathtracer.core.render.AccelManager;
-import dev.pathtracer.core.render.DynamicBlas;
+import dev.pathtracer.core.render.DlssMode;
 import dev.pathtracer.mc.entity.EntityCapture;
 import dev.pathtracer.core.render.FrameParams;
 import dev.pathtracer.core.render.LightGrid;
@@ -21,6 +17,7 @@ import dev.pathtracer.core.render.TraceRenderer;
 import dev.pathtracer.core.vk.FrameRing;
 import dev.pathtracer.core.vk.Vk;
 import dev.pathtracer.core.vk.VkCtx;
+import dev.pathtracer.mc.ShaderPreparation.PreparedShader;
 import dev.pathtracer.mc.mixin.FrontendGpuDeviceAccessor;
 import dev.pathtracer.mc.pack.PackCompiler;
 import dev.pathtracer.mc.pack.ShaderPack;
@@ -30,26 +27,20 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.GameRenderer;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
-import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.client.renderer.texture.SpriteLoader;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.core.SectionPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.packs.resources.PreparableReloadListener;
 import net.minecraft.server.packs.resources.ResourceManager;
-import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.LevelChunk;
-import net.minecraft.world.level.dimension.DimensionType;
 import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.VkCommandBuffer;
 
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
-import java.util.LinkedHashMap;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 
@@ -84,7 +75,7 @@ public final class PathTracer {
 	private final java.util.Map<net.minecraft.resources.Identifier, SpriteLoader.Preparations> pendingAtlases = new java.util.LinkedHashMap<>();
 	private CloudTexture clouds;
 	private dev.pathtracer.core.vk.GpuTimers timers;
-	private double cpuRecordMs;
+	private final FrameStatistics statistics = new FrameStatistics();
 	private final dev.pathtracer.core.CpuProfile.Section pTick = prof.section("world_tick"), pBlas = prof.section("blas_upload_record"),
 			pDynamic = prof.section("entities_upload"), pTlas = prof.section("tlas_write"),
 			pLights = prof.section("light_grid"), pLightUpload = prof.section("light_grid_upload"),
@@ -92,46 +83,33 @@ public final class PathTracer {
 			pSlot = prof.section("frame_slot_begin"), pWait = prof.section("gpu_timeline_wait"),
 			pRetire = prof.section("gpu_resource_retire"), pTrace = prof.section("trace_record"),
 			pAtlas = prof.section("atlas_cloud_uploads"), pFrame = prof.section("total");
-	private int blasBuiltLastFrame, blasMaxPerSecond, blasWindow;
-	private long lastFrameNanos;
-	private static final int BENCHMARK_BUCKETS = 8192;
-	private int[] benchmarkFrames;
-	private int benchmarkCount;
-	private double benchmarkMax;
-	private final java.util.PriorityQueue<SlowFrame> slowFrames =
-			new java.util.PriorityQueue<>(java.util.Comparator.comparingDouble(SlowFrame::ms));
-	private java.util.List<java.lang.management.GarbageCollectorMXBean> benchmarkGc;
-	private java.lang.management.ThreadMXBean benchmarkThread;
-	private long previousGcMs, previousThreadNanos;
-	private boolean previousTracing;
-	private record SlowFrame(int number, double ms, long gcMs, long threadNanos, boolean tracing, Map<String, Long> stages) {}
+	private final FrameBenchmark benchmark = new FrameBenchmark();
+	private boolean restirGi = true;
 
 	private static final String DEBUG = String.valueOf(System.getenv("PATHTRACER_DEBUG"));
 
 	private int anchorX = Integer.MIN_VALUE, anchorY, anchorZ;
-	private double frameMsWindowMax, frameMsMaxLastSecond, frameMsAvg;
-	private long blasWindowStart;
-	private DynamicBlas entityCasters, entityOverlays, playerShadow;
-	private final DynamicBlas[] dynamic = new DynamicBlas[3];
+	private EntityGeometry entities;
 	private static final it.unimi.dsi.fastutil.floats.FloatArrayList EMPTY_EMITTERS = new it.unimi.dsi.fastutil.floats.FloatArrayList();
-	private static final EntityCapture.Quads EMPTY_QUADS = new EntityCapture.Quads();
-	private static final int[] DYNAMIC_MASKS = {AccelManager.MASK_CASTERS, AccelManager.MASK_NON_CASTERS, AccelManager.MASK_SHADOW_ONLY};
 	private ShaderPack pack;
 	private String packError;
 	private String startupPackId;
 	private boolean warmedFrameResources;
 	private boolean resourceReload;
+	private volatile long startupStarted;
+	private int reportedProgress;
+	private volatile boolean shaderPrepared;
+	private CompletableFuture<Void> pipelineBuild;
 	private boolean drewWorld;
 	private int vignetteTint;
-	private CompletableFuture<StartupShader> startupShader;
-	private record StartupShader(ShaderPack pack, byte[] spirv, byte[] lut, byte[] hdrLut, String fallbackReason) {}
-	private record PreparedReload(StartupShader shader, Throwable failure) {}
+	private CompletableFuture<PreparedShader> startupShader;
+	private record PreparedReload(PreparedShader shader, Throwable failure) {}
 
 	private TextureAtlas blockAtlas;
 	private SpriteLoader.Preparations blockAtlasPrep;
 
 	private boolean f7Down, f8Down;
-	private long startNanos = System.nanoTime();
+	private final FrameCapture frameCapture = new FrameCapture(frame);
 	private long lastStatsLog;
 	private long lastSourceCheck;
 	private int sourceHash;
@@ -167,15 +145,14 @@ public final class PathTracer {
 
 	public void shutdown() {
 		world.close();
-		if (state != State.ACTIVE) return;
+		if (pipelineBuild != null) pipelineBuild.handle((ignored, error) -> null).join();
+		if (state != State.ACTIVE && pipelineBuild == null) return;
 		vkDeviceWaitIdle(ctx.device);
 		renderer.close();
 		pbr.close();
 		clouds.close();
 		timers.close();
-		entityCasters.close();
-		entityOverlays.close();
-		playerShadow.close();
+		entities.close();
 		lights.close();
 		accel.close();
 		ring.close();
@@ -210,32 +187,7 @@ public final class PathTracer {
 	}
 
 	public void beginWorldFrame() {
-		long now = System.nanoTime();
-		long gcMs = 0, cpuNanos = -1;
-		if (benchmarkFrames != null) {
-			for (var gc : benchmarkGc) gcMs += Math.max(0, gc.getCollectionTime());
-			if (benchmarkThread.isCurrentThreadCpuTimeSupported()) cpuNanos = benchmarkThread.getCurrentThreadCpuTime();
-		}
-		if (lastFrameNanos != 0) {
-			double ms = (now - lastFrameNanos) / 1e6;
-			frameMsWindowMax = Math.max(frameMsWindowMax, ms);
-			if (benchmarkFrames != null) {
-				benchmarkFrames[Math.min((int) (ms * 8), BENCHMARK_BUCKETS - 1)]++;
-				benchmarkCount++;
-				benchmarkMax = Math.max(benchmarkMax, ms);
-				if (slowFrames.size() < 12 || ms > slowFrames.peek().ms) {
-					if (slowFrames.size() == 12) slowFrames.remove();
-					long threadDelta = cpuNanos >= 0 && previousThreadNanos >= 0 ? cpuNanos - previousThreadNanos : -1;
-					slowFrames.add(new SlowFrame(benchmarkCount, ms, gcMs - previousGcMs, threadDelta,
-							previousTracing, prof.frameNanos()));
-				}
-			}
-			frameMsAvg = frameMsAvg == 0 ? ms : frameMsAvg * 0.95 + ms * 0.05;
-		}
-		lastFrameNanos = now;
-		previousGcMs = gcMs;
-		previousThreadNanos = cpuNanos;
-		previousTracing = isActive();
+		benchmark.record(statistics.beginFrame(), isActive(), prof);
 		prof.resetFrame();
 		prof.begin(pVanilla);
 	}
@@ -291,8 +243,18 @@ public final class PathTracer {
 		prof.end(pTick);
 		if (!config.enabled) return;
 
-		if (!fillFrame(gameRenderer, cam, levelState.skyRenderState, level)) return;
+		if (!frameCapture.fillFrame(gameRenderer, cam, levelState.skyRenderState, level, blockAtlas, pack, config)) return;
 
+		frame.diffuseRays = diffuseRays();
+		frame.restirGi = restirGi;
+		frame.giDenoise = giDenoiseEnabled();
+		frame.rayReconstruction = rayReconstructionEnabled();
+		frame.dlss = dlssMode();
+		frame.halfResRrGi = config.halfResRrGi;
+		frame.secondBounce = diffuseBounces() == 2;
+		frame.renderDistanceBlocks = radius * 16;
+
+		int blasBuilt;
 		long cpu0 = System.nanoTime();
 		prof.begin(pSlot);
 		int slot = ring.begin();
@@ -312,7 +274,7 @@ public final class PathTracer {
 			prof.begin(pBlas);
 			int pendingBefore = accel.pendingCount();
 			accel.buildPending(cb, slot);
-			blasBuiltLastFrame = Math.max(0, pendingBefore - accel.pendingCount());
+			blasBuilt = Math.max(0, pendingBefore - accel.pendingCount());
 			prof.end(pBlas);
 			timers.mark(cb, slot, 2);
 			updateAnchor(cam.pos.x, cam.pos.y, cam.pos.z);
@@ -322,6 +284,8 @@ public final class PathTracer {
 			boolean noEntities = DEBUG.contains("noentities");
 			frame.weather = !noEntities && capture.captureWeather(levelState.weatherRenderState);
 			frame.sunTexture = 0;
+			frame.endSkyTexture = 0;
+			frame.endFlash.zero();
 			if (frame.celestial > 0) {
 				var atlas = mc.getAtlasManager().getAtlasOrThrow(net.minecraft.data.AtlasIds.CELESTIALS);
 				var id = net.minecraft.resources.Identifier.withDefaultNamespace("sun");
@@ -331,13 +295,26 @@ public final class PathTracer {
 				var moon = atlas.getSprite(net.minecraft.resources.Identifier.withDefaultNamespace(
 						"moon/" + levelState.skyRenderState.moonPhase.getSerializedName()));
 				frame.moonUv.set(moon.getU1(), moon.getV1(), moon.getU0(), moon.getV0());
+			} else if (frame.dimension == 2) {
+				var skyId = net.minecraft.resources.Identifier.withDefaultNamespace("textures/environment/end_sky.png");
+				var skyView = mc.getTextureManager().getTexture(skyId).getTextureView();
+				frame.endSkyTexture = Math.max(0, capture.registerTexture(skyView, skyId));
+				var flash = level.endFlashState();
+				float intensity = flash == null ? 0.0f : flash.getIntensity(mc.getDeltaTracker().getGameTimeDeltaPartialTick(false));
+
+				if (flash != null && intensity > 1.0e-5f) {
+					var atlas = mc.getAtlasManager().getAtlasOrThrow(net.minecraft.data.AtlasIds.CELESTIALS);
+					var id = net.minecraft.resources.Identifier.withDefaultNamespace("end_flash");
+					var sprite = atlas.getSprite(id);
+					frame.sunTexture = Math.max(0, capture.registerTexture(atlas.getTextureView(), id));
+					frame.endFlashUv.set(sprite.getU0(), sprite.getV0(), sprite.getU1(), sprite.getV1());
+					frame.endFlash.set(flash.getXAngle(), flash.getYAngle(), intensity);
+				}
 			}
-			uploadDynamic(cb, slot, entityCasters, noEntities ? EMPTY_QUADS : capture.casters, capture, ax, ay, az);
-			uploadDynamic(cb, slot, entityOverlays, noEntities ? EMPTY_QUADS : capture.nonCasters, capture, ax, ay, az);
-			uploadDynamic(cb, slot, playerShadow, noEntities ? EMPTY_QUADS : capture.playerShadow, capture, ax, ay, az);
+			entities.upload(cb, slot, capture, !noEntities, ax, ay, az);
 			prof.end(pDynamic);
 			prof.begin(pTlas);
-			long tlas = accel.buildTlas(cb, slot, ax, ay, az, dynamic, DYNAMIC_MASKS);
+			long tlas = entities.buildTlas(cb, slot, ax, ay, az);
 			prof.end(pTlas);
 			timers.mark(cb, slot, 3);
 			prof.begin(pLights);
@@ -352,12 +329,11 @@ public final class PathTracer {
 			frame.specularView = blockMaps[1];
 			pbr.update(cb);
 			frame.cloudView = clouds.view();
-			fillClouds(levelState, gameRenderer.gameRenderState().optionsRenderState, ax, az);
+			frameCapture.fillClouds(levelState, gameRenderer.gameRenderState().optionsRenderState, clouds, ax, az);
+			frame.hdr = HdrDisplay.active();
 			prof.begin(pTrace);
 			drewWorld = renderer.record(cb, slot, tlas, accel.tableAddress(slot), lights, frame,
-					ax, ay, az, capture.textureViews, HdrDisplay.active(), config.diffuseGi, config.worldGiCache,
-					config.sampleGiLights, config.specularGi, giDenoiseEnabled(), rayReconstructionEnabled(),
-					noEntities ? EMPTY_EMITTERS : capture.emitters);
+					ax, ay, az, capture.textureViews, noEntities ? EMPTY_EMITTERS : capture.emitters);
 			prof.end(pTrace);
 			timers.mark(cb, slot, 4);
 			Vk.fullBarrier(cb);
@@ -368,17 +344,9 @@ public final class PathTracer {
 			encoder.signalSemaphore(ring.timeline, ring.frameValue(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
 		}
 		double cpuMs = (System.nanoTime() - cpu0) / 1e6;
-		cpuRecordMs = cpuRecordMs == 0 ? cpuMs : cpuRecordMs * 0.9 + cpuMs * 0.1;
 		prof.end(pFrame);
 		prof.endFrame();
-		blasWindow = Math.max(blasWindow, blasBuiltLastFrame);
-		if (System.nanoTime() - blasWindowStart > 1_000_000_000L) {
-			blasMaxPerSecond = blasWindow;
-			frameMsMaxLastSecond = frameMsWindowMax;
-			frameMsWindowMax = 0;
-			blasWindow = 0;
-			blasWindowStart = System.nanoTime();
-		}
+		statistics.endFrame(cpuMs, blasBuilt);
 		logStats();
 	}
 
@@ -387,90 +355,6 @@ public final class PathTracer {
 		anchorX = (int) Math.floor(x / 512) * 512;
 		anchorY = (int) Math.floor(y / 512) * 512;
 		anchorZ = (int) Math.floor(z / 512) * 512;
-	}
-
-	private void uploadDynamic(VkCommandBuffer cb, int slot, DynamicBlas blas, EntityCapture.Quads q, EntityCapture capture,
-			int ax, int ay, int az) {
-		int n = Math.min(q.count(), AccelManager.MAX_QUADS);
-		if (n == 0) {
-			blas.build(cb, slot, 0);
-			return;
-		}
-		long p = blas.map(slot, n);
-		float ox = (float) (capture.camX() - ax), oy = (float) (capture.camY() - ay), oz = (float) (capture.camZ() - az);
-		float[] pos = q.pos.elements();
-		for (int i = 0, m = n * 12; i < m; i += 3, p += 12) {
-			MemoryUtil.memPutFloat(p, pos[i] + ox);
-			MemoryUtil.memPutFloat(p + 4, pos[i + 1] + oy);
-			MemoryUtil.memPutFloat(p + 8, pos[i + 2] + oz);
-		}
-		MemoryUtil.memFloatBuffer(p, n * 8).put(q.uv.elements(), 0, n * 8);
-		p += (long) n * 32;
-		MemoryUtil.memIntBuffer(p, n * 2).put(q.info.elements(), 0, n * 2);
-		blas.build(cb, slot, n);
-	}
-
-	private void fillClouds(net.minecraft.client.renderer.state.level.LevelRenderState levelState,
-							net.minecraft.client.renderer.state.OptionsRenderState options, int ax, int az) {
-		var status = options.cloudStatus;
-		boolean visible = status != net.minecraft.client.CloudStatus.OFF && ((levelState.cloudColor >>> 24) & 0xFF) > 0
-				&& levelState.skyRenderState.skybox == DimensionType.Skybox.OVERWORLD;
-		frame.cloudMode = !visible ? 0 : status == net.minecraft.client.CloudStatus.FANCY ? 2 : 1;
-		double offset = (levelState.gameTime % (clouds.width * 400L)) + levelState.worldPartialTicks;
-		double wrapX = clouds.width * 12.0, wrapZ = clouds.height * 12.0;
-		frame.cloudOffsetX = (float) floorMod(ax + offset * 0.030000001, wrapX);
-		frame.cloudOffsetZ = (float) floorMod(az + 3.96, wrapZ);
-		frame.cloudBottomY = levelState.cloudHeight;
-		int c = levelState.cloudColor;
-		frame.cloudColor.set(((c >> 16) & 255) / 255f, ((c >> 8) & 255) / 255f, (c & 255) / 255f);
-		frame.cloudRange = options.cloudRange * 16f;
-	}
-
-	private static double floorMod(double v, double m) {
-		return v - Math.floor(v / m) * m;
-	}
-
-	private boolean fillFrame(GameRenderer gameRenderer, CameraRenderState cam, SkyRenderState sky, ClientLevel level) {
-		var target = gameRenderer.mainRenderTarget();
-		GpuTexture color = target.getColorTexture();
-		if (!(color instanceof VulkanGpuTexture vkColor)) return false;
-		frame.targetImage = vkColor.vkImage();
-		frame.targetFormat = VulkanConst.toVk(color.getFormat());
-		frame.width = target.width;
-		frame.height = target.height;
-		if (blockAtlas == null || !(blockAtlas.getTextureView() instanceof VulkanGpuTextureView atlasView)) return false;
-		frame.albedoView = atlasView.vkImageView();
-
-		frame.invViewProj.set(cam.projectionMatrix).mul(cam.viewRotationMatrix).invert();
-		frame.camX = cam.pos.x;
-		frame.camY = cam.pos.y;
-		frame.camZ = cam.pos.z;
-
-		boolean overworldSky = sky.skybox == DimensionType.Skybox.OVERWORLD;
-		frame.celestial = overworldSky ? 1 : 0;
-		frame.sunDir.set(0, 1, 0).rotateX(sky.sunAngle).rotateY((float) Math.toRadians(-90));
-		frame.moonDir.set(0, 1, 0).rotateX(sky.moonAngle).rotateY((float) Math.toRadians(-90));
-		frame.moonBrightness = overworldSky ? 0.15f + 0.85f * Math.abs(4 - sky.moonPhase.index()) / 4f : 0;
-		if (sky.skyColor != null) frame.skyColor.set(sky.skyColor);
-		else frame.skyColor.set(0.02f);
-		if (sky.sunriseAndSunsetColor != null) frame.sunsetColor.set(sky.sunriseAndSunsetColor);
-		else frame.sunsetColor.zero();
-		frame.rainBrightness = overworldSky ? sky.rainBrightness : 1;
-		frame.thunder = overworldSky ? level.getThunderLevel(1.0f) : 0;
-		frame.diffuseRays = diffuseRays();
-		frame.secondBounce = diffuseBounces() == 2;
-		frame.starBrightness = sky.starBrightness;
-		frame.starAngle = sky.starAngle;
-		frame.underwater = cam.fogType == net.minecraft.world.level.material.FogType.WATER;
-		if (frame.underwater) {
-			var fog = cam.fogData;
-			frame.waterFogColor.set(fog.color.x, fog.color.y, fog.color.z);
-			frame.waterFogStart = fog.environmentalStart;
-			frame.waterFogEnd = fog.environmentalEnd;
-		}
-		frame.timeSeconds = (System.nanoTime() - startNanos) / 1e9f;
-		frame.dimension = level.dimension() == Level.NETHER ? 1 : level.dimension() == Level.END ? 2 : 0;
-		return true;
 	}
 
 	void warmStartupRenderer(Minecraft client) {
@@ -485,9 +369,7 @@ public final class PathTracer {
 				var target = client.gameRenderer.mainRenderTarget();
 				if (target != null && target.width > 0 && target.height > 0) {
 					renderer.prepareOutput(target.width, target.height);
-					entityCasters.prepareCapacity(1024);
-					entityOverlays.prepareCapacity(256);
-					playerShadow.prepareCapacity(256);
+					entities.prepareCapacity();
 					warmedFrameResources = true;
 				}
 			}
@@ -499,43 +381,23 @@ public final class PathTracer {
 		String id = selectedShaderPack();
 		if (startupShader != null && id.equals(startupPackId)) return;
 		startupPackId = id;
-		startupShader = prepareShader(id, true, ForkJoinPool.commonPool());
+		startupShader = ShaderPreparation.prepare(shaderPackDirectory(), config, id, true, ForkJoinPool.commonPool());
 	}
 
-	private CompletableFuture<StartupShader> prepareShader(String id, boolean initial, Executor executor) {
-		var requested = new LinkedHashMap<>(config.optionsFor(id));
-		var zip = new LinkedHashMap<>(config.optionsFor(id + ".zip"));
-		var builtin = new LinkedHashMap<>(config.optionsFor("builtin"));
-		return CompletableFuture.supplyAsync(() -> {
-			byte[] lut = initial ? TraceRenderer.prepareLut(false) : null;
-			byte[] hdrLut = initial ? TraceRenderer.prepareLut(true) : null;
-			try {
-				ShaderPack candidate = readShaderPack(id);
-				return compileStartup(candidate, candidate.id.equals(id) ? requested : zip, lut, hdrLut, null);
-			} catch (Exception e) {
-				if (!initial || id.equals("builtin")) throw new CompletionException(e);
-				try {
-					return compileStartup(ShaderPack.builtin(), builtin, lut, hdrLut, e.toString());
-				} catch (Exception fallback) {
-					fallback.addSuppressed(e);
-					throw new CompletionException(fallback);
-				}
-			}
-		}, executor);
-	}
+	public float loadingProgress(float vanilla) {
+		long start = startupStarted;
+		if (start == 0) return vanilla;
 
-	private static StartupShader compileStartup(ShaderPack pack, Map<String, String> options, byte[] lut, byte[] hdrLut, String fallbackReason) {
-		long started = System.nanoTime();
-		ByteBuffer code = PackCompiler.compile(pack, options);
-		try {
-			byte[] spirv = new byte[code.remaining()];
-			code.get(spirv);
-			PathTracerClient.LOGGER.info("[pathtracer] prepared '{}' on the shader worker in {} ms",
-					pack.name, (System.nanoTime() - started) / 1_000_000);
-			return new StartupShader(pack, spirv, lut, hdrLut, fallbackReason);
-		} finally {
-			MemoryUtil.memFree(code);
+		float seconds = (System.nanoTime() - start) * 1.0e-9f;
+		float shader = shaderPrepared ? 1.0f : Math.min(0.94f, seconds / 21.0f);
+		float pipelines = renderer == null ? 0.0f : renderer.pipelineProgress();
+		float progress = 0.18f * vanilla + 0.33f * shader + 0.46f * pipelines;
+		if (progress * 100 >= reportedProgress + 5) {
+			reportedProgress = (int) (progress * 100);
+			PathTracerClient.LOGGER.debug("Loading overlay {}%, vanilla {}, pipelines {}", reportedProgress, vanilla, pipelines);
 		}
+
+		return progress;
 	}
 
 	CompletableFuture<Void> reloadRenderResources(ResourceManager resources, Executor prepare,
@@ -546,15 +408,23 @@ public final class PathTracer {
 		resourceReload = true;
 		String id = selectedShaderPack();
 		boolean initial = state == State.UNINITIALIZED;
-		return prepareShader(id, initial, prepare).handle(PreparedReload::new)
+		if (initial) {
+			shaderPrepared = false;
+			startupStarted = System.nanoTime();
+		}
+
+		return ShaderPreparation.prepare(shaderPackDirectory(), config, id, initial, prepare).handle((shader, failure) -> {
+					if (initial) shaderPrepared = true;
+					return new PreparedReload(shader, failure);
+				})
 				.thenCompose(barrier::wait)
 				.thenComposeAsync(prepared -> {
-					if (!config.enabled || !id.equals(selectedShaderPack())) return CompletableFuture.completedFuture(null);
+					if (!config.enabled || !id.equals(selectedShaderPack())) return CompletableFuture.<Void>completedFuture(null);
 					if (state == State.UNINITIALIZED) {
 						startupPackId = id;
 						startupShader = prepared.failure == null ? CompletableFuture.completedFuture(prepared.shader)
 								: CompletableFuture.failedFuture(prepared.failure);
-						bootstrap();
+						return bootstrap(prepare, apply);
 					} else if (prepared.failure != null) {
 						packError = prepared.failure.toString();
 						PathTracerClient.LOGGER.error("Shader preparation during resource reload failed", prepared.failure);
@@ -567,23 +437,35 @@ public final class PathTracer {
 							PathTracerClient.LOGGER.error("Failed to install reloaded shader pack", e);
 						}
 					}
-					if (state != State.ACTIVE) return CompletableFuture.completedFuture(null);
+					return CompletableFuture.<Void>completedFuture(null);
+				}, apply).thenComposeAsync(ignored -> {
+					if (!config.enabled || !id.equals(selectedShaderPack()) || state != State.ACTIVE) {
+						return CompletableFuture.completedFuture(null);
+					}
+
 					return pbr.prepareReload(resources, prepare).thenRunAsync(() -> {
 						pbr.publishReload();
 						uploadReloadTextures();
 						PathTracerClient.LOGGER.info("[pathtracer] render resources ready before resource reload completion");
 					}, apply);
-				}, apply).whenCompleteAsync((ignored, failure) -> resourceReload = false, apply);
+				}, apply).whenCompleteAsync((ignored, failure) -> {
+					startupStarted = 0;
+					resourceReload = false;
+				}, apply);
 	}
 
-	private void installPreparedShader(StartupShader prepared) {
-		ByteBuffer code = MemoryUtil.memAlloc(prepared.spirv.length);
+	private void installPreparedShader(PreparedShader prepared) {
+		buildPipelines(prepared);
+		pack = prepared.pack();
+	}
+
+	private void buildPipelines(PreparedShader prepared) {
+		ByteBuffer code = MemoryUtil.memAlloc(prepared.spirv().length);
 		try {
-			renderer.setShader(code.put(prepared.spirv).flip());
+			renderer.setShader(code.put(prepared.spirv()).flip());
 		} finally {
 			MemoryUtil.memFree(code);
 		}
-		pack = prepared.pack;
 	}
 
 	private void uploadReloadTextures() {
@@ -604,62 +486,70 @@ public final class PathTracer {
 	}
 
 	private void bootstrap() {
+		bootstrap(Runnable::run, Runnable::run).join();
+	}
+
+	private CompletableFuture<Void> bootstrap(Executor prepare, Executor apply) {
 		if (PathTracerClient.isBlockedByOtherMods()) {
-			disable("Iris is installed: the path tracer and Iris cannot run together (С2)");
-			return;
+			disable("Iris is installed: the path tracer and Iris cannot run together (РЎ2)");
+			return CompletableFuture.completedFuture(null);
 		}
 		GpuDevice device = RenderSystem.getDevice();
 		if (!(device instanceof FrontendGpuDevice frontend)) {
 			disable("unknown GPU device implementation");
-			return;
+			return CompletableFuture.completedFuture(null);
 		}
 		GpuDeviceBackend backend = ((FrontendGpuDeviceAccessor) frontend).pathtracer$backend();
 		if (!(backend instanceof VulkanDevice vk)) {
 			disable("the game is not running on the Vulkan backend (set Video Settings > Graphics API: Vulkan, or launch with --graphicsBackend vulkan)");
-			return;
+			return CompletableFuture.completedFuture(null);
 		}
 		var caps = vk.vkDevice().getCapabilities();
 		if (!caps.VK_KHR_ray_query || !caps.VK_KHR_acceleration_structure) {
 			disable("GPU " + vk.getDeviceInfo().name() + " does not support hardware ray tracing (NVIDIA RTX required)");
-			return;
+			return CompletableFuture.completedFuture(null);
 		}
 		try {
-			StartupShader prepared = startupShader.join();
+			PreparedShader prepared = startupShader.join();
 			startupShader = null;
 			vulkanDevice = vk;
 			ctx = new VkCtx(vk.vkDevice(), vk.graphicsQueue().vkQueue(), vk.graphicsQueue().queueFamilyIndex());
 			ring = new FrameRing(ctx);
 			accel = new AccelManager(ctx, ring, prof);
 			lights = new LightGrid(ctx, ring);
-			renderer = new TraceRenderer(ctx, ring, prepared.lut, prepared.hdrLut);
+			renderer = new TraceRenderer(ctx, ring, prepared.lut(), prepared.hdrLut());
 			pbr = new PbrLibrary(ctx, ring);
 			EntityCapture.get().setPbrResolver(pbr::lookup);
 			clouds = new CloudTexture(ctx, ring);
 			timers = new dev.pathtracer.core.vk.GpuTimers(ctx, 5);
-			entityCasters = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
-			entityOverlays = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
-			dynamic[0] = entityCasters;
-			dynamic[1] = entityOverlays;
-			playerShadow = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
-			dynamic[2] = playerShadow;
+			entities = new EntityGeometry(ctx, ring, accel);
 			pendingAtlases.forEach(pbr::onAtlasUploaded);
 			pendingAtlases.clear();
-			installPreparedShader(prepared);
-			if (prepared.fallbackReason != null) {
-				config.pack = "builtin";
-				PathTracerClient.LOGGER.warn("Using the built-in shader pack: {}", prepared.fallbackReason);
-				chat("pack error: " + prepared.fallbackReason, ChatFormatting.RED);
-			}
-			state = State.ACTIVE;
-			if (config.denoiser == null) {
-				config.denoiser = NgxRayReconstruction.supportedOn(vk.vkDevice())
-						? Config.Denoiser.NVIDIA : Config.Denoiser.BUILTIN;
-				config.save();
-			}
-			PathTracerClient.LOGGER.info("[pathtracer] active on {}, shader '{}' ready", ctx.deviceName, pack.name);
+			pipelineBuild = CompletableFuture.runAsync(() -> buildPipelines(prepared), prepare);
+			return pipelineBuild.thenRunAsync(() -> {
+				pack = prepared.pack();
+				if (prepared.fallbackReason() != null) {
+					config.pack = "builtin";
+					PathTracerClient.LOGGER.warn("Using the built-in shader pack: {}", prepared.fallbackReason());
+					chat("pack error: " + prepared.fallbackReason(), ChatFormatting.RED);
+				}
+				state = State.ACTIVE;
+				if (config.denoiser == null) {
+					config.denoiser = NgxRayReconstruction.supportedOn(vk.vkDevice())
+							? Config.Denoiser.NVIDIA : Config.Denoiser.BUILTIN;
+					config.save();
+				}
+				PathTracerClient.LOGGER.info("[pathtracer] active on {}, shader '{}' ready", ctx.deviceName, pack.name);
+				pipelineBuild = null;
+			}, apply).exceptionallyAsync(failure -> {
+				PathTracerClient.LOGGER.error("[pathtracer] initialization failed", failure);
+				disable("initialization failed: " + failure);
+				return null;
+			}, apply);
 		} catch (Throwable t) {
 			PathTracerClient.LOGGER.error("[pathtracer] initialization failed", t);
 			disable("initialization failed: " + t);
+			return CompletableFuture.completedFuture(null);
 		}
 	}
 
@@ -673,7 +563,7 @@ public final class PathTracer {
 		if (reasonShown || state != State.UNSUPPORTED) return;
 		var player = Minecraft.getInstance().player;
 		if (player == null) return;
-		player.sendSystemMessage(Component.literal("[Path Tracer] disabled: " + unsupportedReason).withStyle(ChatFormatting.YELLOW));
+		player.sendSystemMessage(Component.literal("[LuxelWave] disabled: " + unsupportedReason).withStyle(ChatFormatting.YELLOW));
 		reasonShown = true;
 	}
 
@@ -705,30 +595,17 @@ public final class PathTracer {
 	}
 
 	public static ShaderPack readShaderPack(String id) throws java.io.IOException {
-		if (id.equals("builtin")) return ShaderPack.builtin();
-		Path dir = shaderPackDirectory();
-		Path p = dir.resolve(id);
-		if (!Files.exists(p)) p = dir.resolve(id + ".zip");
-		if (!Files.exists(p)) throw new java.io.IOException("pack not found: " + dir.resolve(id));
-		return ShaderPack.fromPath(p);
+		return ShaderPreparation.read(shaderPackDirectory(), id);
 	}
 
 	public Map<String, String> shaderPackOptions(String id) {
 		return config.optionsFor(id);
 	}
 
-	private String effectivePackOption(String key, String fallback) {
-		if (pack == null) return fallback;
-		var option = pack.options.get(key);
-		if (option == null) return fallback;
-		String value = option.normalize(config.optionsFor(pack.id).get(key));
-		return value == null ? option.fallback() : value;
-	}
-
 	public String saveShaderPackOptions(ShaderPack candidate, Map<String, String> values) {
 		if (values.equals(config.optionsFor(candidate.id))) return null;
 		try {
-			ByteBuffer spirv = PackCompiler.compile(candidate, values);
+			ByteBuffer spirv = PackCompiler.compile(candidate, values, ShaderPreparation.shaderCache());
 			try {
 				if (state == State.ACTIVE && pack != null && pack.id.equals(candidate.id)) {
 					renderer.setShader(spirv);
@@ -757,7 +634,7 @@ public final class PathTracer {
 		long t0 = System.nanoTime();
 		try {
 			ShaderPack candidate = readShaderPack(selectedShaderPack());
-			ByteBuffer spirv = PackCompiler.compile(candidate, config.optionsFor(candidate.id));
+			ByteBuffer spirv = PackCompiler.compile(candidate, config.optionsFor(candidate.id), ShaderPreparation.shaderCache());
 			try {
 				renderer.setShader(spirv);
 			} finally {
@@ -782,7 +659,7 @@ public final class PathTracer {
 
 	private static void chat(String msg, ChatFormatting color) {
 		var player = Minecraft.getInstance().player;
-		if (player != null) player.sendSystemMessage(Component.literal("[Path Tracer] " + msg).withStyle(color));
+		if (player != null) player.sendSystemMessage(Component.literal("[LuxelWave] " + msg).withStyle(color));
 	}
 
 	public void setEnabled(boolean enabled) {
@@ -790,6 +667,29 @@ public final class PathTracer {
 		if (renderer != null) renderer.resetHistory();
 		config.save();
 		if (enabled) prepareStartupShader();
+	}
+
+	public void setRrProfileMask(int mask) {
+		if (mask < 0 || mask > 127) {
+			throw new IllegalArgumentException("Invalid RR profile mask");
+		}
+
+		frame.rrProfileMask = mask;
+	}
+
+	public boolean halfResRrGiEnabled() {
+		return config.halfResRrGi;
+	}
+
+	public void setHalfResRrGi(boolean enabled) {
+		config.halfResRrGi = enabled;
+		if (renderer != null) renderer.resetHistory();
+		config.save();
+	}
+
+	public void setRestirGi(boolean enabled) {
+		restirGi = enabled;
+		if (renderer != null) renderer.resetHistory();
 	}
 
 	public void setDiffuseGi(boolean enabled) {
@@ -833,6 +733,16 @@ public final class PathTracer {
 
 	public boolean diffuseGiEnabled() { return config.diffuseGi; }
 	public boolean specularGiEnabled() { return config.specularGi; }
+	public DlssMode dlssMode() {
+		return config.dlss == null ? DlssMode.DLAA : config.dlss;
+	}
+
+	public void setDlssMode(DlssMode mode) {
+		config.dlss = mode;
+		if (renderer != null) renderer.resetHistory();
+		config.save();
+	}
+
 	public Config.Denoiser denoiser() {
 		return config.denoiser == null ? Config.Denoiser.BUILTIN : config.denoiser;
 	}
@@ -872,44 +782,12 @@ public final class PathTracer {
 	}
 
 	public void startFrameBenchmark() {
-		lastFrameNanos = 0;
-		benchmarkFrames = new int[BENCHMARK_BUCKETS];
-		benchmarkCount = 0;
-		benchmarkMax = 0;
-		slowFrames.clear();
-		benchmarkGc = java.lang.management.ManagementFactory.getGarbageCollectorMXBeans();
-		benchmarkThread = java.lang.management.ManagementFactory.getThreadMXBean();
+		statistics.resetFrameClock();
+		benchmark.start();
 	}
 
 	public com.google.gson.JsonObject finishFrameBenchmark() {
-		var report = new com.google.gson.JsonObject();
-		if (benchmarkFrames == null) return report;
-		report.addProperty("frames", benchmarkCount);
-		if (benchmarkCount > 0) {
-			int rank = (int) Math.ceil(benchmarkCount * 0.99);
-			int bucket = 0;
-			while (bucket < BENCHMARK_BUCKETS - 1 && (rank -= benchmarkFrames[bucket]) > 0) bucket++;
-			report.addProperty("p99_ms", round2(bucket == BENCHMARK_BUCKETS - 1
-					? benchmarkMax : Math.min((bucket + 1) / 8.0, benchmarkMax)));
-			report.addProperty("worst_ms", round2(benchmarkMax));
-		}
-		var details = new com.google.gson.JsonArray();
-		slowFrames.stream().sorted(java.util.Comparator.comparingDouble(SlowFrame::ms).reversed()).forEach(sample -> {
-			var entry = new com.google.gson.JsonObject();
-			entry.addProperty("frame", sample.number);
-			entry.addProperty("ms", round2(sample.ms));
-			entry.addProperty("gc_collection_ms_observed", sample.gcMs);
-			if (sample.threadNanos >= 0) entry.addProperty("render_thread_cpu_ms", round2(sample.threadNanos / 1e6));
-			entry.addProperty("tracing", sample.tracing);
-			var stages = new com.google.gson.JsonObject();
-			sample.stages.forEach((name, nanos) -> stages.addProperty(name, round2(nanos / 1e6)));
-			entry.add("stages_ms", stages);
-			details.add(entry);
-		});
-		report.add("slowest_frames", details);
-		slowFrames.clear();
-		benchmarkFrames = null;
-		return report;
+		return benchmark.finish();
 	}
 
 	public com.google.gson.JsonObject stats() {
@@ -923,23 +801,39 @@ public final class PathTracer {
 		o.addProperty("diffuse_gi", config.diffuseGi);
 		o.addProperty("specular_gi", config.specularGi);
 		o.addProperty("gi_denoise", giDenoiseEnabled());
+		o.addProperty("dlss", dlssMode().name());
+		o.addProperty("render_width", renderer == null ? 0 : renderer.renderWidth());
+		o.addProperty("render_height", renderer == null ? 0 : renderer.renderHeight());
 		o.addProperty("denoiser", denoiser().name().toLowerCase(java.util.Locale.ROOT));
 		o.addProperty("ray_reconstruction", renderer != null && renderer.rayReconstructionActive());
 		o.addProperty("ray_reconstruction_requested", rayReconstructionEnabled());
 		o.addProperty("diffuse_rays", diffuseRays());
+		o.addProperty("restir_di", renderer != null && renderer.restirDiActive());
+		o.addProperty("restir_gi", renderer != null && renderer.restirGiActive());
 		o.addProperty("diffuse_bounces", diffuseBounces());
-		o.addProperty("sky_light_percent", Double.parseDouble(effectivePackOption("PT_SKY_LIGHT_PERCENT", "200")));
-		o.addProperty("tone_mapping", !effectivePackOption("PT_TONE_MAPPING", "1").equals("0"));
+		o.addProperty("sky_light_percent", Double.parseDouble(config.effectiveOption(pack, "PT_SKY_LIGHT_PERCENT", "200")));
+		o.addProperty("tone_mapping", !config.effectiveOption(pack, "PT_TONE_MAPPING", "1").equals("0"));
 		o.addProperty("weather_traced", frame.weather);
 		o.addProperty("underwater", frame.underwater);
 		o.addProperty("entity_lights", EntityCapture.get().emitters.size() / 6);
 		o.addProperty("world_gi_cache", config.worldGiCache);
+		o.addProperty("half_res_rr_gi", config.halfResRrGi);
 		o.addProperty("sample_gi_lights", config.sampleGiLights);
+		o.addProperty("rr_profile_mask", frame.rrProfileMask);
 		if (state != State.ACTIVE) {
 			o.addProperty("reason", unsupportedReason);
 			return o;
 		}
 		o.addProperty("pack", pack == null ? null : pack.name);
+		if (frame.dimension == 2) {
+			ClientLevel level = Minecraft.getInstance().level;
+			if (level != null) o.addProperty("end_clock_ticks", level.getDefaultClockTime());
+
+			o.addProperty("end_sky_texture", frame.endSkyTexture);
+			o.addProperty("end_flash_pitch", frame.endFlash.x);
+			o.addProperty("end_flash_yaw", frame.endFlash.y);
+			o.addProperty("end_flash_intensity", frame.endFlash.z);
+		}
 		o.addProperty("pack_error", packError);
 		o.addProperty("sections", accel.sectionCount());
 		o.addProperty("sections_pending", accel.pendingCount());
@@ -947,87 +841,11 @@ public final class PathTracer {
 		o.addProperty("sections_meshing", world.inFlight());
 		o.addProperty("tlas_instances", accel.instanceCount());
 		o.addProperty("block_lights", lights.lightCount());
-		o.addProperty("entity_quads", entityCasters.quadCount);
-		o.addProperty("player_shadow_quads", playerShadow.quadCount);
-		o.addProperty("overlay_quads", entityOverlays.quadCount);
+		entities.addCounts(o);
 		o.addProperty("entity_textures", EntityCapture.get().textureCount());
-		com.google.gson.JsonObject time = new com.google.gson.JsonObject();
-		time.addProperty("gpu_atlas_cloud_uploads_ms", round2(timers.ms(0)));
-		time.addProperty("gpu_section_blas_ms", round2(timers.ms(1)));
-		time.addProperty("gpu_entity_blas_tlas_ms", round2(timers.ms(2)));
-		time.addProperty("gpu_trace_ms", round2(timers.ms(3)));
-		time.addProperty("section_snapshots_created", world.sectionSnapshotsCreated());
-		time.addProperty("section_snapshots_reused", world.sectionSnapshotsReused());
-		var passTimings = new com.google.gson.JsonObject();
-		renderer.addPassTimings(passTimings);
-		if (!passTimings.isEmpty()) time.add("gpu_pass_ms", passTimings);
-		time.addProperty("blas_built_max_per_frame_last_s", blasMaxPerSecond);
-		time.addProperty("frame_ms_avg", round2(frameMsAvg));
-		time.addProperty("frame_ms_max_last_s", round2(frameMsMaxLastSecond));
-		com.google.gson.JsonObject cpu = new com.google.gson.JsonObject();
-		for (var e : prof.sections().entrySet()) {
-			com.google.gson.JsonObject sec = new com.google.gson.JsonObject();
-			sec.addProperty("avg_ms", round2(e.getValue().avgMs));
-			sec.addProperty("max_ms_last_s", round2(e.getValue().maxMs));
-			cpu.add(e.getKey(), sec);
-		}
-		time.add("cpu", cpu);
-		long gcCount = 0, gcMs = 0;
-		for (var gc : java.lang.management.ManagementFactory.getGarbageCollectorMXBeans()) {
-			gcCount += Math.max(0, gc.getCollectionCount());
-			gcMs += Math.max(0, gc.getCollectionTime());
-		}
-		time.addProperty("gc_collections", gcCount);
-		time.addProperty("gc_time_ms_total", gcMs);
-		time.addProperty("cpu_record_ms", round2(cpuRecordMs));
-		time.addProperty("fps", Minecraft.getInstance().getFps());
-		var target = Minecraft.getInstance().gameRenderer.mainRenderTarget();
-		time.addProperty("resolution", target.width + "x" + target.height);
-		o.add("timing", time);
-
-		com.google.gson.JsonObject mem = new com.google.gson.JsonObject();
-		long[] sec = accel.sectionMemoryBytes();
-		mem.addProperty("section_vertex_data", sec[0]);
-		mem.addProperty("section_blas", sec[1]);
-		mem.addProperty("section_blas_compaction_saved", sec[2]);
-		mem.addProperty("entity_dynamic", entityCasters.memoryBytes() + entityOverlays.memoryBytes() + playerShadow.memoryBytes());
-		mem.addProperty("diffuse_gi_buffers", renderer.giBufferBytes());
-		mem.addProperty("world_gi_cache", renderer.worldCacheBytes());
-		mem.addProperty("pathtracer_total", vmaAllocatedBytes(ctx.vma));
-		mem.addProperty("vanilla_total", vmaAllocatedBytes(vulkanDevice.vma()));
-		try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
-
-			var memProps = org.lwjgl.vulkan.VkPhysicalDeviceMemoryProperties.calloc(stack);
-			org.lwjgl.vulkan.VK10.vkGetPhysicalDeviceMemoryProperties(ctx.physicalDevice, memProps);
-			var budgets = org.lwjgl.util.vma.VmaBudget.calloc(memProps.memoryHeapCount(), stack);
-			org.lwjgl.util.vma.Vma.vmaGetHeapBudgets(ctx.vma, budgets);
-			long usage = 0, budget = 0, heapSize = 0;
-			for (int h = 0; h < memProps.memoryHeapCount(); h++) {
-				if ((memProps.memoryHeaps(h).flags() & org.lwjgl.vulkan.VK10.VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
-				usage += budgets.get(h).usage();
-				budget += budgets.get(h).budget();
-				heapSize += memProps.memoryHeaps(h).size();
-			}
-			mem.addProperty("process_vram_usage", usage);
-			mem.addProperty("process_vram_without_pathtracer", usage - vmaAllocatedBytes(ctx.vma));
-			mem.addProperty("vram_budget", budget);
-			mem.addProperty("vram_total", heapSize);
-			mem.addProperty("memory_budget_ext", ctx.device.getCapabilities().VK_EXT_memory_budget);
-		}
-		o.add("memory", mem);
+		o.add("timing", statistics.timing(timers, renderer, world, prof));
+		o.add("memory", FrameStatistics.memory(ctx, vulkanDevice.vma(), accel, renderer, entities));
 		return o;
-	}
-
-	private static double round2(double v) {
-		return Math.round(v * 100) / 100.0;
-	}
-
-	private static long vmaAllocatedBytes(long vma) {
-		try (org.lwjgl.system.MemoryStack stack = org.lwjgl.system.MemoryStack.stackPush()) {
-			var stats = org.lwjgl.util.vma.VmaTotalStatistics.calloc(stack);
-			org.lwjgl.util.vma.Vma.vmaCalculateStatistics(vma, stats);
-			return stats.total().statistics().allocationBytes();
-		}
 	}
 
 	private void watchSources() {
@@ -1037,11 +855,8 @@ public final class PathTracer {
 		lastSourceCheck = now;
 		try {
 			ShaderPack p = readShaderPack(selectedShaderPack());
-			int h = java.util.Objects.hashCode(ShaderPack.classpath("/assets/pathtracer/shaders/core/trace.comp"));
-			h = h * 31 + java.util.Objects.hashCode(ShaderPack.classpath("/assets/pathtracer/shaders/pt/api.glsl"));
-			h = h * 31 + java.util.Objects.hashCode(ShaderPack.classpath("/assets/pathtracer/shaders/pt/labpbr.glsl"));
-			h = h * 31 + java.util.Objects.hashCode(p.read("pack.json"));
-			for (String file : p.entryPoints.values()) h = h * 31 + java.util.Objects.hashCode(p.read(file));
+			int h = PackCompiler.sourceHash(p);
+
 			if (sourceHash != 0 && h != sourceHash) {
 				PathTracerClient.LOGGER.info("[pathtracer] shader sources changed, reloading pack");
 				loadPack();

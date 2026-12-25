@@ -38,7 +38,7 @@ public final class ChunkBorderPass {
 			matrices.mul(camera.viewRotationMatrix);
 			var target = client.gameRenderer.mainRenderTarget();
 			try (var prepared = dispatcher.prepareFrame(submits);
-				 var pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "Path Tracer chunk borders",
+				 var pass = RenderSystem.getDevice().createCommandEncoder().createRenderPass(() -> "LuxelWave chunk borders",
 						 target.getColorTextureView(), Optional.empty(), target.getDepthTextureView(), OptionalDouble.empty())) {
 				RenderSystem.bindDefaultUniforms(pass);
 				prepared.executeAlwaysOnTop(pass);

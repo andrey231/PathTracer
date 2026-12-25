@@ -9,6 +9,24 @@ declared dependencies. Select **NVIDIA** under **Denoiser** in Video Settings wh
 driver provides NGX. If NGX fails to initialise, the renderer uses the built-in denoiser
 and records the cause in the log.
 
+## DLSS Super Resolution
+
+The unified DLSS-D feature performs reconstruction and upscaling in one evaluation.
+The `dlss` configuration values are `DLAA` (default), `QUALITY`, `BALANCED` and
+`PERFORMANCE`. The renderer traces 100%, 66.7%, 58% or 50% of each output dimension,
+respectively. Scaled modes use Halton jitter and pixel-space motion vectors without jitter.
+A primary ray samples the input pixel center plus the Halton offset. This moves the
+projected scene by the opposite amount, so the NGX jitter parameters receive the
+negative of that offset on both axes. Both offsets use input pixels. The motion
+vector is the previous unjittered projection minus the current sample position.
+Light changes invalidate lighting history independently of camera motion.
+Specular hit distances are paired with the camera-relative world-to-view and
+view-to-clip transforms. JOML column-major storage for column vectors matches
+the row-major transpose needed for row vectors.
+
+Tone mapping and presentation run at output resolution. The built-in denoiser and
+direct-only rendering always use native resolution.
+
 ## Optional diagnostics in this folder
 
 The native bridge and probe are no longer required by the mod. They stay useful when

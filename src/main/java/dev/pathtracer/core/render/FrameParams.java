@@ -6,6 +6,8 @@ import org.joml.Vector4f;
 
 public final class FrameParams {
 
+	public final Matrix4f worldToView = new Matrix4f();
+	public final Matrix4f viewToClip = new Matrix4f();
 	public final Matrix4f invViewProj = new Matrix4f();
 
 	public double camX, camY, camZ;
@@ -20,6 +22,9 @@ public final class FrameParams {
 	public float thunder;
 	public final Vector4f sunUv = new Vector4f();
 	public int sunTexture;
+	public int endSkyTexture;
+	public final Vector4f endFlashUv = new Vector4f();
+	public final Vector3f endFlash = new Vector3f();
 	public final Vector4f moonUv = new Vector4f();
 	public float starAngle;
 	public boolean underwater;
@@ -27,6 +32,17 @@ public final class FrameParams {
 	public float waterFogStart, waterFogEnd;
 	public boolean weather;
 	public int diffuseRays;
+	public boolean restirGi;
+	public boolean hdr;
+	public boolean diffuseGi;
+	public boolean specularGi;
+	public boolean worldGiCache;
+	public boolean sampleGiLights;
+	public boolean giDenoise;
+	public boolean rayReconstruction;
+	public DlssMode dlss = DlssMode.DLAA;
+	public boolean halfResRrGi;
+	public int rrProfileMask;
 	public boolean secondBounce;
 	public float starBrightness;
 	public float timeSeconds;
@@ -37,6 +53,8 @@ public final class FrameParams {
 	public long targetImage;
 	public int targetFormat;
 	public int width, height;
+	public int renderDistanceBlocks;
+	public boolean volumetricFog;
 
 	public long albedoView, normalView, specularView;
 

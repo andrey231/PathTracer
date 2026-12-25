@@ -10,4 +10,3 @@ pluginManagement {
 }
 
 rootProject.name = 'pathtracer'
-include 'agent-bridge'

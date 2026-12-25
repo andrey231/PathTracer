@@ -1,6 +1,8 @@
-# Path Tracer
+# LuxelWave
 
 Client-side Fabric mod for Minecraft Java Edition 26.3. The renderer uses Vulkan ray queries for primary visibility, shadows, diffuse global illumination and reflections.
+
+[Download LuxelWave 0.1.0-beta.1](https://github.com/andrey231/PathTracer/releases/tag/v0.1.0-beta.1) · [VOLT screenshots](https://github.com/andrey231/VOLT#screenshots)
 
 ## Requirements
 
@@ -17,16 +19,16 @@ The renderer requires an NVIDIA GPU with Vulkan acceleration structure and ray q
 ## Installation
 
 1. Install Fabric Loader and Fabric API for Minecraft 26.3.
-2. Place the Path Tracer JAR in the client profile's `mods/` directory.
+2. Place the LuxelWave JAR in the client profile's `mods/` directory. When upgrading from Path Tracer, remove the old JAR first. Both versions use the Fabric ID `pathtracer` and share the same settings.
 3. Select Vulkan as the graphics backend or pass `--graphicsBackend vulkan` as a game argument.
 4. Start the client. Initial resource loading includes shader compilation and GPU resource allocation.
 
-The mod includes a default shader pack. To install [VOLT](https://github.com/andrey231/VOLT) or another Pack API v1 implementation, place its ZIP or directory in `shaderpacks/pathtracer/`. Select the pack under **Options → Shader Packs** and confirm with **Done**.
+The mod includes a default shader pack. To install [VOLT](https://github.com/andrey231/VOLT) or another Pack API v1 implementation, place its ZIP or directory in `shaderpacks/pathtracer/`. Select the pack under **Options в†’ Shader Packs** and confirm with **Done**.
 
 | Control | Function |
 | --- | --- |
 | F7 | Toggle tracing while retaining scene data |
-| F8 | Recompile the active shader pack |
+| F8 | Reload the active shader pack |
 | Video Settings | Configure HDR, denoising, reflections, diffuse ray count and bounce count |
 | Shader Settings | Edit the active pack's material, lighting and output parameters |
 
@@ -52,13 +54,23 @@ python tools/release.py
 
 ## Renderer
 
-- **Geometry.** Worker threads tessellate 16 × 16 × 16 block sections. Each section has a compacted bottom-level acceleration structure (BLAS). Dynamic geometry includes entities, block entities, items, text and particles. The renderer rebuilds the top-level acceleration structure each frame.
+- **Geometry.** Worker threads tessellate 16 Г— 16 Г— 16 block sections. Each section has a compacted bottom-level acceleration structure (BLAS). Dynamic geometry includes entities, block entities, items, text and particles. The renderer rebuilds the top-level acceleration structure each frame.
 - **Lighting.** A spatial grid indexes block emitters. The shader evaluates up to 64 candidates per pixel. Diffuse and specular paths use separate buffers. Water, glass and weather have dedicated shading paths.
+- **ReSTIR DI.** With either denoiser and diffuse GI or reflections enabled, static primary hits in cells containing more than eight block lights use two reservoirs per pixel. Each reservoir draws eight stratified candidates and combines them with reprojected samples from the previous pixel and a nearby pixel. Reuse requires compatible depth, geometric normal and ordered light list. Visibility is traced again for the selected lights. The two history buffers require 32 bytes per screen pixel. With denoising off or both indirect passes disabled, primary hits use exhaustive direct lighting. Direct lighting at secondary hits uses weighted light sampling.
+- **ReSTIR GI.** Enabled automatically with diffuse GI and either denoiser. The legacy restirGi configuration field is ignored. Both modes reconnect a neighboring path from the previous frame, correct its solid angle and test visibility. Sky paths retain their direction. The built-in denoiser also uses a reprojected temporal reservoir with a maximum path age of five frames and a stored sample count capped at two. Ray Reconstruction stores one fresh sample per diffuse sampling location. A visible neighbor contributes up to 25% of the indirect estimate. Its weight falls as the receiver displacement grows relative to the bounce distance or the solid-angle correction departs from unity. Dynamic receivers, glass crossings and glossy endpoints bypass history storage. This bounded approximation can introduce bias near occlusion boundaries and lag during lighting changes. Two 32-byte buffers per sampling location require 225 MiB at 2560 Г— 1440 with full-resolution Ray Reconstruction or 56.25 MiB with either half-resolution path.
 - **Materials.** LabPBR 1.3 normal and specular maps use the `_n` and `_s` suffixes. Resource reloads rebuild the corresponding atlases. Missing maps use neutral defaults.
+- **World GI cache with native NVIDIA RR.** Each eligible diffuse pixel traces its own ray. Static rough surfaces share lighting across diffuse and reflected hits. The base key identifies a block, face normal and plane offset. Direct lighting variance and sample count select a 2x2, 4x4 or 8x8 subdivision when needed. Fine samples blend in as they accumulate. Each hit retains its material response. Two 8 MiB hash tables and a 2 MiB staging buffer support up to 32,768 training samples per frame. Small shadows may soften and lighting changes may take several frames to converge.
+
+- **Half-res GI for NVIDIA RR.** This optional mode traces one diffuse path per 2Г—2 pixel group. The sampled pixel rotates each frame. Weighted secondary lighting examines up to eight candidates per hit. Depth and surface normals guide temporal accumulation and reconstruction at output resolution. Direct lighting and specular reflections retain their full resolution. Thin edges can flicker or lose indirect light when surrounding samples belong to different surfaces.
 - **Denoising.** Available modes are Off, Built-in and NVIDIA. On Windows x64, [Ray Reconstruction](tools/ngx/README.md) loads NGX components from the installed driver through the Java Foreign Function and Memory API. Initialization failure selects the built-in denoiser.
+- **DLSS.** With NVIDIA denoising and either diffuse GI or reflections enabled, select DLAA (native, default), Quality, Balanced or Performance in Video Settings. The installed driver handles both reconstruction and upscaling. No extra DLL or mod is needed.
 - **Output.** The default pack uses ACES 2.0 transforms for SDR and HDR. [The LUT generator](tools/bake_aces_lut.py) uses OpenColorIO 2.5.1 and NumPy. HDR uses a 1,000-nit transform and scRGB presentation. The renderer falls back to SDR if scRGB is unavailable.
 
 ## Pack API v1
+
+Compiled shaders are stored in `.cache/pathtracer/shaders` under the game directory. The cache keeps up to 16 entries. Changes to included GLSL or effective shader options select a new entry. Unreadable or damaged entries are recompiled. You can remove this directory while the game is closed.
+
+DLSS handles temporal reconstruction at the selected scale. The renderer evaluates unobstructed Overworld sky at output resolution.
 
 The compiler resolves GLSL includes in Java and inserts five modules from `pack.json` into the compute shader. See the [default manifest](src/main/resources/assets/pathtracer/shaderpacks/default/pack.json), [frame and material types](src/main/resources/assets/pathtracer/shaders/pt/api.glsl) and [LabPBR decoder](src/main/resources/assets/pathtracer/shaders/pt/labpbr.glsl).
 
@@ -85,16 +97,26 @@ Boolean pairs create toggles, numeric ranges create sliders and lists create cyc
 - `PT_TONE_MAPPING` enables the pack's output transform by default. The helper `pt_aces2_srgb` converts linear Rec.709 to encoded sRGB.
 - Define `PT_BLOCK_LIGHT_BOUNDED_RANGE` only if `pt_block_light` returns zero for distances greater than or equal to `level + 1`. This allows early distance culling.
 
+### Optional atmospheric haze
+
+Define `PT_ATMOSPHERIC_HAZE` and implement `vec4 pt_atmospheric_haze(vec3 dir, float distance, float skyAccess, float renderDistance)` in the sky module. The arguments are the normalized world-space view direction, ray length in blocks, normalized skylight at the hit and horizontal render distance in blocks. Return linear RGB and opacity. The renderer applies the result to primary geometry in the Overworld before particle and weather overlays. Underwater views use the water volume instead.
+
+### Optional volumetric fog
+
+Declare `PT_VOLUMETRIC_FOG` as a boolean pack option and implement `vec4 pt_fog_medium(float altitude, float distance, float cosine, vec3 incident, vec3 local)` in the sky module. The inputs are world height, distance in blocks, the view ray's dot product with the dominant celestial light direction, shadowed celestial irradiance and local lighting. Return a linear RGB scattering source function and extinction per block in alpha.
+
+The renderer integrates 32 logarithmic slices over 127 blocks per 12 Г— 12 pixel tile and interpolates accumulated scattering and opacity at the first hit. The volume runs in Overworld air and composites in front of optional distant haze.
+
 ## Development
 
-The development client loads [Agent Bridge](agent-bridge/README.md) and reloads modified shaders automatically. The release JAR excludes the bridge and its probes.
+The development client reloads modified shaders automatically.
 
 | Gradle argument for `runClient` | Function |
 | --- | --- |
 | `"-Ppathtracer.world=New World"` | Open a local save |
 | `-Ppathtracer.validation=true` | Enable Vulkan validation layers from the Vulkan SDK |
 | `-Ppathtracer.gpuav=true` | Enable GPU-assisted validation |
-| `-Ppathtracer.profilePasses=true` | Report GPU timings through `pt_status.timing.gpu_pass_ms` |
+| `-Ppathtracer.profilePasses=true` | Enable per-pass GPU timing |
 | `-Ppathtracer.debug=nocompact` | Disable BLAS compaction for memory comparisons |
 | `-Ppathtracer.debug=checktlas` | Check TLAS consistency |
 | `-Ppathtracer.zgc=true` | Use ZGC |
@@ -102,5 +124,5 @@ The development client loads [Agent Bridge](agent-bridge/README.md) and reloads 
 Use `gradlew.bat genSources` for IDE sources. To compare the in-game screenshot with the presented Windows client area, install Pillow 11.2.1 or later and windows-capture 2.0.1 or later for background Vulkan capture.
 
 ```powershell
-python tools/capture_minecraft_window.py run/agent-bridge/endpoint.json build/minecraft-window.png
+python tools/capture_minecraft_window.py path/to/endpoint.json build/minecraft-window.png
 ```

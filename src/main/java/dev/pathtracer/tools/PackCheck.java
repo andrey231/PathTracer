@@ -13,7 +13,12 @@ public final class PackCheck {
 		ShaderPack pack = args.length > 0 ? ShaderPack.fromPath(Path.of(args[0])) : ShaderPack.builtin();
 		long t0 = System.nanoTime();
 		ByteBuffer spirv = PackCompiler.compile(pack, Map.of());
-		System.out.printf("OK: pack '%s' -> %d bytes of SPIR-V in %d ms%n", pack.name, spirv.remaining(), (System.nanoTime() - t0) / 1_000_000);
-		MemoryUtil.memFree(spirv);
+
+		try {
+			FrameLayoutCheck.verify(spirv);
+			System.out.printf("OK: pack '%s' -> %d bytes of SPIR-V in %d ms%n", pack.name, spirv.remaining(), (System.nanoTime() - t0) / 1_000_000);
+		} finally {
+			MemoryUtil.memFree(spirv);
+		}
 	}
 }

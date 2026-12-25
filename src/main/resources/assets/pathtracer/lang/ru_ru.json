@@ -1,9 +1,14 @@
 {
+  "pathtracer.dlss.dlaa": "DLAA",
+  "pathtracer.dlss.quality": "Качество",
+  "pathtracer.dlss.balanced": "Баланс",
+  "pathtracer.dlss.performance": "Производительность",
+  "pathtracer.dlss.tooltip": "Работает с шумоподавлением NVIDIA при включённом рассеянном освещении или отражениях. DLAA сохраняет родное разрешение.",
   "pathtracer.shaderpacks": "Шейдерпаки",
   "pathtracer.shaderpacks.off": "Выключено",
   "pathtracer.shaderpacks.off.description": "Стандартный рендер Minecraft",
   "pathtracer.shaderpacks.builtin": "Встроенный",
-  "pathtracer.shaderpacks.builtin.description": "Шейдеры Path Tracer по умолчанию",
+  "pathtracer.shaderpacks.builtin.description": "Шейдеры LuxelWave по умолчанию",
   "pathtracer.shaderpacks.folder_error": "Не удалось открыть папку шейдерпаков",
   "pathtracer.shaderpacks.compile_error": "Ошибка шейдерпака: %s",
   "pathtracer.shaderpacks.settings": "Настройки шейдера",
@@ -36,7 +41,7 @@
   "pathtracer.pack.option.NORMAL_MAPS.description": "Использует LabPBR-карты нормалей для детализации поверхности.",
   "pathtracer.pack.option.LABPBR_NORMAL_OPENGL": "Нормали OpenGL",
   "pathtracer.pack.option.LABPBR_NORMAL_OPENGL.description": "Инвертирует зелёный канал LabPBR-карт нормалей.",
-  "pathtracer.hdr": "HDR (Path Tracer)",
+  "pathtracer.hdr": "HDR (LuxelWave)",
   "pathtracer.hdr.tooltip": "Подавать HDR-сигнал на совместимый дисплей.",
   "pathtracer.hdr.unavailable": "Для текущего дисплея Vulkan не сообщает режим HDR. Проверьте поддержку монитора и включите HDR в системе. Пока используется SDR.",
   "pathtracer.graphics": "Трассировка лучей",
@@ -48,6 +53,8 @@
   "pathtracer.denoiser.nvidia": "NVIDIA",
   "pathtracer.diffuse_rays": "Диффузные лучи",
   "pathtracer.diffuse_rays.tooltip": "Максимум лучей на выборку GI. На ярко освещённых поверхностях лучей меньше.",
+  "pathtracer.half_res_rr_gi": "GI ½ для NVIDIA RR",
+  "pathtracer.half_res_rr_gi.tooltip": "Одна проба рассеянного света на 2×2 пикселя. Ускоряет трассировку, но мелкие детали освещения могут мерцать.",
   "pathtracer.diffuse_bounces": "Отскоки GI",
   "pathtracer.diffuse_bounces.tooltip": "Второй отскок использует мировой кэш GI."
 }

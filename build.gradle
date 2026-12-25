@@ -3,8 +3,10 @@ plugins {
 }
 
 base {
-	archivesName = 'pathtracer'
+	archivesName = 'LuxelWave'
 }
+
+apply from: 'gradle/frame-uniforms.gradle'
 
 loom {
 	mods {
@@ -43,15 +45,10 @@ dependencies {
 	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
 	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
 	// LWJGL (vulkan, vma, shaderc) comes with Minecraft itself (Я1).
-
-	// Agent Bridge: test interface for AI agents, dev client only (not shipped with the mod).
-	localRuntime project(':agent-bridge')
-	// optional: registers path tracer probes in the bridge when it is present
-	compileOnly project(':agent-bridge')
 }
 
 tasks.named('jar') {
-	exclude 'dev/pathtracer/tools/**', 'dev/pathtracer/mc/compat/AgentBridgeProbes*.class'
+	exclude 'dev/pathtracer/tools/**'
 	from('docs/RELEASE.md') {
 		into 'META-INF'
 	}

@@ -4,6 +4,7 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -24,9 +25,21 @@ public final class ShaderCompiler {
 	private static final int MAX_DEPTH = 16;
 
 	public static ByteBuffer compileCompute(String source, String name, Function<String, String> includes, Map<String, String> defines) {
+		return compileCompute(source, name, includes, defines, null);
+	}
+
+	public static ByteBuffer compileCompute(String source, String name, Function<String, String> includes,
+			Map<String, String> defines, Path cache) {
+		String expanded = expand(source, name, includes);
+		if (cache == null) return compile(expanded, name, defines);
+
+		return ShaderCache.load(cache, expanded, name, defines, () -> compile(expanded, name, defines));
+	}
+
+	public static String expand(String source, String name, Function<String, String> includes) {
 		StringBuilder out = new StringBuilder(source.length() * 4);
 		expand(source, name, includes, new HashSet<>(), out, 0);
-		return compile(out.toString(), name, defines);
+		return out.toString();
 	}
 
 	private static void expand(String src, String file, Function<String, String> includes, Set<String> seen, StringBuilder out, int depth) {

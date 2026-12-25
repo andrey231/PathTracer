@@ -41,10 +41,12 @@ replay_*.log
 
 # local run logs
 runcl*.log
-agent-bridge/run/
+/agent-bridge/
 
 # Local NGX ABI probe outputs
 /rr_abi_probe.cod
 /rr_abi_probe.obj
 
 /LightingRefs/
+/.local/checks/
+__pycache__/

@@ -1,5 +1,7 @@
 package dev.pathtracer.mc;
 
+import dev.pathtracer.core.render.DlssMode;
+import dev.pathtracer.mc.pack.ShaderPack;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.fabricmc.loader.api.FabricLoader;
@@ -20,6 +22,8 @@ public final class Config {
 
 	public boolean enabled = true;
 	public boolean diffuseGi = true;
+	public DlssMode dlss = DlssMode.DLAA;
+	public boolean halfResRrGi = false;
 	public int diffuseRays = 4;
 	public int diffuseBounces = 2;
 	private Integer skyLightPercent;
@@ -40,6 +44,16 @@ public final class Config {
 		Map<String, String> values = shaderPackOptions.get(id);
 		if (values == null && id.endsWith(".zip")) values = shaderPackOptions.get(id.substring(0, id.length() - 4));
 		return values == null ? Map.of() : values;
+	}
+
+	String effectiveOption(ShaderPack pack, String key, String fallback) {
+		if (pack == null) return fallback;
+
+		var option = pack.options.get(key);
+		if (option == null) return fallback;
+
+		String value = option.normalize(optionsFor(pack.id).get(key));
+		return value == null ? option.fallback() : value;
 	}
 
 	public void putOptions(String id, Map<String, String> values) {

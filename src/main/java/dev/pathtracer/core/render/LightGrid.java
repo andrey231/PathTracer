@@ -17,6 +17,7 @@ import static org.lwjgl.vulkan.VK12.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 
 public final class LightGrid implements AutoCloseable {
 	public static final int LIGHT_BYTES = 32;
+	private static final int CELL_LIGHT_BYTES = 8;
 
 	public static final int MAX_PER_CELL = 64;
 	private static final long MIN_REBUILD_NANOS = 250_000_000L;
@@ -26,11 +27,11 @@ public final class LightGrid implements AutoCloseable {
 
 	private static final class Grid {
 		final int originX, originY, originZ, dimX, dimY, dimZ, lightCount, anchorX, anchorY, anchorZ, worldEpoch, lightRevision;
-		ByteBuffer lights, cells, indices;
+		ByteBuffer lights, cells;
 
 		Grid(int originX, int originY, int originZ, int dimX, int dimY, int dimZ, int lightCount,
 				int anchorX, int anchorY, int anchorZ, int worldEpoch, int lightRevision,
-			 ByteBuffer lights, ByteBuffer cells, ByteBuffer indices) {
+				ByteBuffer lights, ByteBuffer cells) {
 			this.originX = originX;
 			this.originY = originY;
 			this.originZ = originZ;
@@ -45,14 +46,12 @@ public final class LightGrid implements AutoCloseable {
 			this.lightRevision = lightRevision;
 			this.lights = lights;
 			this.cells = cells;
-			this.indices = indices;
 		}
 
 		void free() {
 			if (lights != null) MemoryUtil.memFree(lights);
 			if (cells != null) MemoryUtil.memFree(cells);
-			if (indices != null) MemoryUtil.memFree(indices);
-			lights = cells = indices = null;
+			lights = cells = null;
 		}
 	}
 
@@ -77,9 +76,9 @@ public final class LightGrid implements AutoCloseable {
 	private Grid current;
 	private Buf gridBuffer, spareBuffer;
 	private long spareLastFrame;
-	private long cellsOffset, indicesOffset;
+	private long cellsOffset;
 	private Grid uploading;
-	private long uploadCells, uploadIndices;
+	private long uploadCells;
 	private int uploadPart, uploadOffset;
 
 	public LightGrid(VkCtx ctx, FrameRing ring) {
@@ -141,99 +140,112 @@ public final class LightGrid implements AutoCloseable {
 	}
 
 	private static Grid build(List<int[]> sections, int camSX, int camSZ, int radius, int minSectionY, int maxSectionY,
-							  int anchorX, int anchorY, int anchorZ, int epoch, int revision) {
+			int anchorX, int anchorY, int anchorZ, int epoch, int revision) {
 		int originX = camSX - radius, originZ = camSZ - radius, originY = minSectionY;
 		int dimX = radius * 2 + 1, dimZ = dimX, dimY = Math.max(1, maxSectionY - minSectionY + 1);
 		int cellCount = dimX * dimY * dimZ;
 
 		int n = 0;
-		for (int[] a : sections) n += a.length / 5;
+		long[][] candidates = new long[cellCount][];
+		int[] counts = new int[cellCount];
+		for (int[] section : sections) {
+			n += section.length / 5;
+			for (int i = 0; i < section.length; i += 5) {
+				int x = section[i] - originX * 16;
+				int y = section[i + 1] - originY * 16;
+				int z = section[i + 2] - originZ * 16;
+				int level = section[i + 3];
+				int color = section[i + 4];
+				int radiusBlocks = level + 1;
+				int range = 2 * radiusBlocks;
+				for (int cz = Math.max(0, (z - radiusBlocks) >> 4); cz <= Math.min(dimZ - 1, (z + radiusBlocks) >> 4); cz++) {
+					int dz = z - cz * 16;
+					int z2 = gapSquared(dz);
+					for (int cy = Math.max(0, (y - radiusBlocks) >> 4); cy <= Math.min(dimY - 1, (y + radiusBlocks) >> 4); cy++) {
+						int dy = y - cy * 16;
+						int yz2 = z2 + gapSquared(dy);
+						if (yz2 >= range * range) continue;
 
-		int[] lights = new int[n * 5];
-		int[] levelCount = new int[16];
-		for (int[] a : sections) for (int i = 3; i < a.length; i += 5) levelCount[Math.min(15, Math.max(0, a[i]))]++;
-		int[] next = new int[16];
-		for (int lv = 15, pos = 0; lv >= 0; lv--) {
-			next[lv] = pos;
-			pos += levelCount[lv];
-		}
-		for (int[] a : sections) {
-			for (int i = 0; i < a.length; i += 5) {
-				int lv = Math.min(15, Math.max(0, a[i + 3]));
-				System.arraycopy(a, i, lights, next[lv]++ * 5, 5);
-			}
-		}
+						for (int cx = Math.max(0, (x - radiusBlocks) >> 4); cx <= Math.min(dimX - 1, (x + radiusBlocks) >> 4); cx++) {
+							int dx = x - cx * 16;
+							int distance2 = yz2 + gapSquared(dx);
+							if (distance2 >= range * range) continue;
 
-		int[] cells = new int[cellCount * 2];
-		int[] fill = new int[cellCount];
-		ByteBuffer indexBytes = null;
-		for (int pass = 0; pass < 2; pass++) {
-			for (int l = 0; l < n; l++) {
-				int x = lights[l * 5], y = lights[l * 5 + 1], z = lights[l * 5 + 2], level = lights[l * 5 + 3];
-				int r = level + 1;
-				int cx0 = Math.max((x - r) >> 4, originX) - originX, cx1 = Math.min((x + r) >> 4, originX + dimX - 1) - originX;
-				int cy0 = Math.max((y - r) >> 4, originY) - originY, cy1 = Math.min((y + r) >> 4, originY + dimY - 1) - originY;
-				int cz0 = Math.max((z - r) >> 4, originZ) - originZ, cz1 = Math.min((z + r) >> 4, originZ + dimZ - 1) - originZ;
-				for (int cz = cz0; cz <= cz1; cz++) {
-					for (int cy = cy0; cy <= cy1; cy++) {
-						for (int cx = cx0; cx <= cx1; cx++) {
-							int c = (cz * dimY + cy) * dimX + cx;
-							if (pass == 0) {
-								if (cells[c * 2 + 1] < MAX_PER_CELL) {
-									cells[c * 2 + 1]++;
-								}
-							} else if (fill[c] < cells[c * 2 + 1]) {
-								indexBytes.putInt((cells[c * 2] + fill[c]++) * Integer.BYTES, l);
-							}
+							int cell = (cz * dimY + cy) * dimX + cx;
+							int packed = (dx + 16) | ((dy + 16) << 6) | ((dz + 16) << 12) | (level << 18);
+							int priority = distance2 * 4 / Math.max(level, 1);
+							if (color == 0xFF6A1A) priority += 128;
+
+							int hash = (section[i] * 73856093 ^ section[i + 1] * 19349663 ^ section[i + 2] * 83492791) * 0x9e3779b9;
+							long key = ((long) priority << 54) | ((long) (hash >>> 24) << 46)
+									| ((long) packed << 24) | (color & 0xffffffL);
+							if (candidates[cell] == null) candidates[cell] = new long[MAX_PER_CELL];
+							counts[cell] = retainLight(candidates[cell], counts[cell], key);
 						}
 					}
 				}
 			}
-			if (pass == 0) {
-				int offset = 0;
-				for (int c = 0; c < cellCount; c++) {
-					cells[c * 2] = offset;
-					offset += cells[c * 2 + 1];
-				}
-				indexBytes = MemoryUtil.memAlloc(Math.max(offset, 1) * Integer.BYTES);
-			}
 		}
 
-		ByteBuffer lightBytes = MemoryUtil.memAlloc(Math.max(n, 1) * LIGHT_BYTES);
-		long lp = MemoryUtil.memAddress(lightBytes);
-		for (int l = 0; l < n; l++) {
-			long o = lp + (long) l * LIGHT_BYTES;
-			int rgb = lights[l * 5 + 4];
-			MemoryUtil.memPutFloat(o, lights[l * 5] - anchorX + 0.5f);
-			MemoryUtil.memPutFloat(o + 4, lights[l * 5 + 1] - anchorY + 0.5f);
-			MemoryUtil.memPutFloat(o + 8, lights[l * 5 + 2] - anchorZ + 0.5f);
-			MemoryUtil.memPutFloat(o + 12, lights[l * 5 + 3]);
-			MemoryUtil.memPutFloat(o + 16, ((rgb >> 16) & 0xFF) / 255f);
-			MemoryUtil.memPutFloat(o + 20, ((rgb >> 8) & 0xFF) / 255f);
-			MemoryUtil.memPutFloat(o + 24, (rgb & 0xFF) / 255f);
-			MemoryUtil.memPutFloat(o + 28, 0);
-		}
-		int[] lightSignatures = new int[n];
-		for (int l = 0; l < n; l++) {
-			int hash = 1;
-			for (int field = 0; field < 5; field++) hash = 31 * hash + lights[l * 5 + field];
-			hash ^= hash >>> 16;
-			hash *= 0x7feb352d;
-			lightSignatures[l] = hash ^ (hash >>> 15);
-		}
+		int total = 0;
+		for (int count : counts) total += count;
+		ByteBuffer lightBytes = MemoryUtil.memAlloc(Math.max(total, 1) * CELL_LIGHT_BYTES);
 		ByteBuffer cellBytes = MemoryUtil.memAlloc(cellCount * 16);
-		long cp = MemoryUtil.memAddress(cellBytes);
-		for (int c = 0; c < cellCount; c++, cp += 16) {
-			int offset = cells[c * 2], count = cells[c * 2 + 1], signature = count;
+		int offset = 0;
+		for (int c = 0; c < cellCount; c++) {
+			int count = counts[c];
+			int signature = count;
+			if (count > 0) java.util.Arrays.sort(candidates[c], 0, count);
 			for (int i = 0; i < count; i++) {
-				signature += lightSignatures[indexBytes.getInt((offset + i) * Integer.BYTES)];
+				long key = candidates[c][i];
+				int packed = (int) (key >>> 24) & 0x3fffff;
+				int color = (int) key & 0xffffff;
+				int address = (offset + i) * CELL_LIGHT_BYTES;
+				lightBytes.putInt(address, packed);
+				lightBytes.putInt(address + 4, color);
+				signature = 31 * (31 * signature + packed) + color;
 			}
-			MemoryUtil.memPutInt(cp, offset);
-			MemoryUtil.memPutInt(cp + 4, count);
-			MemoryUtil.memPutInt(cp + 8, signature);
-			MemoryUtil.memPutInt(cp + 12, 0);
+
+			cellBytes.putInt(c * 16, offset);
+			cellBytes.putInt(c * 16 + 4, count);
+			cellBytes.putInt(c * 16 + 8, signature);
+			cellBytes.putInt(c * 16 + 12, 0);
+			offset += count;
 		}
-		return new Grid(originX, originY, originZ, dimX, dimY, dimZ, n, anchorX, anchorY, anchorZ, epoch, revision, lightBytes, cellBytes, indexBytes);
+
+		return new Grid(originX, originY, originZ, dimX, dimY, dimZ, n, anchorX, anchorY, anchorZ, epoch, revision, lightBytes, cellBytes);
+	}
+
+	private static int gapSquared(int coordinate) {
+		int gap = Math.max(0, Math.abs(2 * coordinate - 15) - 16);
+		return gap * gap;
+	}
+
+	private static int retainLight(long[] heap, int count, long key) {
+		if (count < heap.length) {
+			int index = count;
+			while (index > 0 && heap[(index - 1) / 2] < key) {
+				heap[index] = heap[(index - 1) / 2];
+				index = (index - 1) / 2;
+			}
+
+			heap[index] = key;
+			return count + 1;
+		}
+
+		if (key >= heap[0]) return count;
+
+		int index = 0;
+		while (index * 2 + 1 < count) {
+			int child = index * 2 + 1;
+			if (child + 1 < count && heap[child + 1] > heap[child]) child++;
+			if (heap[child] <= key) break;
+			heap[index] = heap[child];
+			index = child;
+		}
+
+		heap[index] = key;
+		return count;
 	}
 
 	public void upload(int ax, int ay, int az) {
@@ -246,7 +258,6 @@ public final class LightGrid implements AutoCloseable {
 					uploading = g;
 					uploadPart = uploadOffset = 0;
 					uploadCells = Vk.alignUp(g.lights.remaining(), 16);
-					uploadIndices = Vk.alignUp(uploadCells + g.cells.remaining(), 16);
 				} else {
 					g.free();
 				}
@@ -255,7 +266,7 @@ public final class LightGrid implements AutoCloseable {
 
 		if (uploading != null) {
 			long started = System.nanoTime();
-			long bytes = uploadIndices + uploading.indices.remaining();
+			long bytes = uploadCells + uploading.cells.remaining();
 			if (spareBuffer == null || spareBuffer.size < bytes) {
 				long capacity = spareBuffer == null ? bytes : Math.max(bytes, spareBuffer.size + (spareBuffer.size >> 1));
 				Buf grown = Buf.dynamic(ctx, Vk.alignUp(capacity, 1L << 20), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -263,13 +274,9 @@ public final class LightGrid implements AutoCloseable {
 				spareBuffer = grown;
 			}
 			int budget = UPLOAD_BYTES_PER_FRAME;
-			while (uploadPart < 3 && budget > 0 && System.nanoTime() - started < UPLOAD_BUDGET_NANOS) {
-				ByteBuffer data = switch (uploadPart) {
-					case 0 -> uploading.lights;
-					case 1 -> uploading.cells;
-					default -> uploading.indices;
-				};
-				long offset = uploadPart == 0 ? 0 : uploadPart == 1 ? uploadCells : uploadIndices;
+			while (uploadPart < 2 && budget > 0 && System.nanoTime() - started < UPLOAD_BUDGET_NANOS) {
+				ByteBuffer data = uploadPart == 0 ? uploading.lights : uploading.cells;
+				long offset = uploadPart == 0 ? 0 : uploadCells;
 				int size = Math.min(Math.min(budget, COPY_CHUNK_BYTES), data.remaining() - uploadOffset);
 				if (size > 0) {
 					MemoryUtil.memCopy(MemoryUtil.memAddress(data) + uploadOffset, spareBuffer.mapped + offset + uploadOffset, size);
@@ -281,13 +288,12 @@ public final class LightGrid implements AutoCloseable {
 					uploadOffset = 0;
 				}
 			}
-			if (uploadPart == 3) {
+			if (uploadPart == 2) {
 				Buf previous = gridBuffer;
 				gridBuffer = spareBuffer;
 				spareBuffer = previous;
 				spareLastFrame = ring.frameValue() - 1;
 				cellsOffset = uploadCells;
-				indicesOffset = uploadIndices;
 				current = uploading;
 				cancelUpload();
 			}
@@ -309,7 +315,6 @@ public final class LightGrid implements AutoCloseable {
 
 	public long lightsAddress(int slot) { return gridBuffer.address; }
 	public long cellsAddress(int slot) { return gridBuffer.address + cellsOffset; }
-	public long indicesAddress(int slot) { return gridBuffer.address + indicesOffset; }
 
 	public int publishedLightRevision() { return current == null ? 0 : current.lightRevision; }
 

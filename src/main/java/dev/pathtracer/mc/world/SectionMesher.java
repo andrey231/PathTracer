@@ -41,6 +41,7 @@ public final class SectionMesher {
 	private static final int WATER = 1 << 21;
 	private static final int TINTED_GLASS = 1 << 22;
 	private static final int STAINED_GLASS = 1 << 23;
+	private static final int FLAME = 1 << 25;
 	private static final int NETHER_PORTAL = 1 << 31;
 	private static final int LAYERS = 3;
 
@@ -90,13 +91,7 @@ public final class SectionMesher {
 			BlockState state = region.getBlockState(p);
 			if (state.isAir()) continue;
 			int emission = state.getLightEmission();
-			if (emission > 0) {
-				lights.add(p.getX());
-				lights.add(p.getY());
-				lights.add(p.getZ());
-				lights.add(emission);
-				lights.add(LightColors.of(state));
-			}
+			int verticesBefore = emission > 0 ? vertexCount() : 0;
 			FluidState fluid = state.getFluidState();
 			if (!fluid.isEmpty()) {
 				int flags = fluid.is(FluidTags.WATER) ? WATER : 0;
@@ -109,6 +104,7 @@ public final class SectionMesher {
 			if (state.getRenderShape() == RenderShape.MODEL) {
 				var block = state.getBlock();
 				final int flags = block == Blocks.NETHER_PORTAL ? NETHER_PORTAL
+						: block == Blocks.FIRE || block == Blocks.SOUL_FIRE ? FLAME
 						: block instanceof TintedGlassBlock ? GLASS | TINTED_GLASS
 						: block instanceof StainedGlassBlock || block instanceof StainedGlassPaneBlock ? GLASS | STAINED_GLASS
 						: block instanceof TransparentBlock || block == Blocks.GLASS_PANE ? GLASS : 0;
@@ -122,12 +118,22 @@ public final class SectionMesher {
 						SectionPos.sectionRelative(p.getX()), SectionPos.sectionRelative(p.getY()), SectionPos.sectionRelative(p.getZ()),
 						level, p, state, blockModels.get(state), state.getSeed(p));
 			}
+
+			if (emission > 0 && (state.getBlock() != Blocks.LAVA || verticesBefore != vertexCount())) {
+				lights.add(p.getX());
+				lights.add(p.getY());
+				lights.add(p.getZ());
+				lights.add(emission);
+				lights.add(LightColors.of(state));
+			}
 		}
 		return build(sx, sy, sz);
 	}
 
 	private void putQuad(float x, float y, float z, BakedQuad quad, QuadInstance instance, int blockLight, int flags, int glassColor) {
 		int layer = (flags & GLASS) != 0 ? 2 : layerOf(quad.materialInfo().layer());
+		if ((flags & FLAME) != 0) layer = 1;
+
 		FloatArrayList ps = pos[layer], us = uv[layer];
 		for (int v = 0; v < 4; v++) {
 			Vector3fc p = quad.position(v);
@@ -143,6 +149,10 @@ public final class SectionMesher {
 		for (int v = 0; v < 4; v++) sky += (instance.getLightCoords(v) >> 20) & 15;
 		info[layer].add((flags & STAINED_GLASS) != 0 ? glassColor : instance.getColor(0));
 		info[layer].add((light & 15) | (layer << 4) | flags | (((sky + 2) / 4) << 26));
+	}
+
+	private int vertexCount() {
+		return pos[0].size() + pos[1].size() + pos[2].size();
 	}
 
 	private SectionMeshData build(int sx, int sy, int sz) {

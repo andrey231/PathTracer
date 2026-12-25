@@ -34,11 +34,13 @@ import java.util.Locale;
 
 public final class EntityCapture {
 	public static final int FLAG_EMISSIVE = 1 << 6;
-	public static final int MAX_EMITTERS = 16;
 	public static final int MAX_TEXTURES = 1024;
 	private static final int FULLBRIGHT = 0xF000F0;
 	private static final int FLAG_BUBBLE = 1 << 25;
 	private static final int FLAG_SUSPENDED_PARTICLE = 1 << 30;
+	private static final int FLAG_CRYSTAL_BEAM = 1;
+	private static final int FLAG_HURT = 2;
+	private static final int FLAG_SKIN_LAYER = 4;
 	private static final int FLAG_PARTICLE = 1 << 7;
 	private static final String[] BUBBLE_SPRITES = {
 			"bubble", "bubble_white", "bubble_pop_0", "bubble_pop_1", "bubble_pop_2", "bubble_pop_3", "bubble_pop_4"
@@ -63,19 +65,31 @@ public final class EntityCapture {
 	}
 
 	private record TypeInfo(boolean capture, Quads target, int texIndex, boolean emissiveType,
-			boolean emissiveIfFullbright, boolean bannerPattern, int emitterColor) {}
+			boolean emissiveIfFullbright, boolean bannerPattern, boolean crystalBeam, int emitterColor, SkinLayer skin) {}
+
+	private enum SkinLayer {
+		NONE, BASE, DECAL;
+
+		static SkinLayer of(String path) {
+			if (path.contains("/horse/horse_markings_") || path.endsWith("/enderman/enderman_eyes.png")) return DECAL;
+			if (path.contains("/horse/horse_") || path.endsWith("/enderman/enderman.png")) return BASE;
+			return NONE;
+		}
+	}
+
+	private record SkinFace(float x, float y, float z, float x2, float y2, float z2, float u, float v) {}
 
 	private record BannerFace(float x, float y, float z, float nx, float ny, float nz) {}
 
 	private static final java.util.Set<String> LOGGED = java.util.concurrent.ConcurrentHashMap.newKeySet();
-	private static final TypeInfo SKIP = new TypeInfo(false, null, 0, false, false, false, 0);
+	private static final TypeInfo SKIP = new TypeInfo(false, null, 0, false, false, false, false, 0, SkinLayer.NONE);
 
 	public final Quads casters = new Quads();
 
 	public final Quads nonCasters = new Quads();
 	public final Quads playerShadow = new Quads();
 
-	public final FloatArrayList emitters = new FloatArrayList(MAX_EMITTERS * 6);
+	public final FloatArrayList emitters = new FloatArrayList();
 	private final SubmitNodeStorage shadowSubmits = new SubmitNodeStorage();
 	private final PoseStack shadowPose = new PoseStack();
 
@@ -85,6 +99,7 @@ public final class EntityCapture {
 	private final Long2IntOpenHashMap textureIndex = new Long2IntOpenHashMap();
 	private final IdentityHashMap<Object, TypeInfo> types = new IdentityHashMap<>();
 	private final IdentityHashMap<Object, Capture> consumers = new IdentityHashMap<>();
+	private final HashMap<SkinFace, Integer> skinFaces = new HashMap<>();
 	private final HashMap<BannerFace, Integer> bannerLayers = new HashMap<>();
 	private boolean active;
 	private double camX, camY, camZ;
@@ -110,7 +125,7 @@ public final class EntityCapture {
 			var id = layer.textureAtlasLocation();
 			var view = Minecraft.getInstance().getTextureManager().getTexture(id).getTextureView();
 			int tex = textureIndex(view, id);
-			return tex < 0 ? SKIP : new TypeInfo(true, nonCasters, tex, false, true, false, 0);
+			return tex < 0 ? SKIP : new TypeInfo(true, nonCasters, tex, false, true, false, false, 0, SkinLayer.NONE);
 		});
 		if (!info.capture) return original;
 		Capture c = consumers.computeIfAbsent(layer, l -> {
@@ -120,6 +135,10 @@ public final class EntityCapture {
 				var suspendedId = Identifier.withDefaultNamespace("generic_0");
 				var suspended = atlas.getSprite(suspendedId);
 				if (suspended.contents().name().equals(suspendedId)) particles.suspendedSprite = suspended;
+				var dripId = Identifier.withDefaultNamespace("drip_fall");
+				var drip = atlas.getSprite(dripId);
+				if (drip.contents().name().equals(dripId)) particles.dripSprite = drip;
+
 				particles.bubbleSprites = new TextureAtlasSprite[BUBBLE_SPRITES.length];
 				for (int i = 0; i < BUBBLE_SPRITES.length; i++) {
 					var id = Identifier.withDefaultNamespace(BUBBLE_SPRITES[i]);
@@ -219,6 +238,7 @@ public final class EntityCapture {
 		types.clear();
 		consumers.clear();
 		bannerLayers.clear();
+		skinFaces.clear();
 		this.camX = camX;
 		this.camY = camY;
 		this.camZ = camZ;
@@ -245,7 +265,7 @@ public final class EntityCapture {
 	private <S> void captureShadowModel(ModelFeatureRenderer.Submit<S> submit) {
 		TypeInfo type = classify(null, submit.renderType());
 		if (!type.capture) return;
-		Capture capture = new Capture(new TypeInfo(true, playerShadow, type.texIndex, false, false, false, 0));
+		Capture capture = new Capture(new TypeInfo(true, playerShadow, type.texIndex, false, false, false, false, 0, SkinLayer.NONE));
 		VertexConsumer vertices = submit.uvMapping() == null ? capture : submit.uvMapping().wrap(capture);
 		shadowPose.last().set(submit.pose());
 		submit.model().setupAnim(submit.state());
@@ -293,55 +313,46 @@ public final class EntityCapture {
 		int texIndex = textureIndex(view, location);
 		if (texIndex < 0) return SKIP;
 		boolean text = renderer instanceof TextFeatureRenderer;
-		boolean emissiveType = name.contains("eyes") || name.contains("energy_swirl") || name.contains("beacon_beam")
-				|| name.contains("end_portal") || name.contains("end_gateway") || name.contains("lightning");
-		Quads target = text || renderer instanceof FlameFeatureRenderer ? nonCasters : casters;
-		boolean emissiveIfFullbright = text || renderer instanceof FlameFeatureRenderer;
-		boolean bannerPattern = name.equals("banner_pattern") && Sheets.BANNER_SHEET.equals(location);
 		String path = location == null ? "" : location.getPath();
+		boolean crystalBeam = path.endsWith("/end_crystal_beam.png");
 		boolean glowSquid = path.contains("/glow_squid");
-		boolean blaze = path.endsWith("/blaze.png");
+		boolean lightning = name.contains("lightning");
+		boolean flame = renderer instanceof FlameFeatureRenderer;
+		boolean emissiveType = glowSquid || lightning || crystalBeam || name.contains("beacon_beam")
+				|| name.contains("end_portal") || name.contains("end_gateway");
+		boolean emissiveIfFullbright = text || flame;
+		Quads target = emissiveIfFullbright ? nonCasters : casters;
+		boolean bannerPattern = name.equals("banner_pattern") && Sheets.BANNER_SHEET.equals(location);
 		int emitterColor = 0;
-		if (glowSquid) emitterColor = 0x47DCC3;
-		else if (blaze || renderer instanceof FlameFeatureRenderer) emitterColor = 0xFF9A48;
-		else if (name.contains("eyes")) {
-			emitterColor = path.contains("spider") ? 0xFF3030 : path.contains("enderman") ? 0xC95FFF : 0xB6E9FF;
-		} else if (emissiveType && (name.contains("lightning") || name.contains("energy_swirl"))) emitterColor = 0xB6D7FF;
-		return new TypeInfo(true, target, texIndex, emissiveType || glowSquid, emissiveIfFullbright, bannerPattern, emitterColor);
+
+		if (glowSquid) {
+			emitterColor = 0x47DCC3;
+		} else if (flame) {
+			emitterColor = 0xFF9A48;
+		} else if (lightning) {
+			emitterColor = 0xB6D7FF;
+		}
+
+		return new TypeInfo(true, target, texIndex, emissiveType, emissiveIfFullbright, bannerPattern,
+				crystalBeam, emitterColor, SkinLayer.of(path));
 	}
 
 	private void addEmitter(float x, float y, float z, int color) {
-		float distance = x * x + y * y + z * z;
-		if (distance > 32 * 32) return;
 		float r = ((color >> 16) & 255) / 255f, g = ((color >> 8) & 255) / 255f, b = (color & 255) / 255f;
-		int replace = -1;
-		float farthest = distance;
+
 		for (int i = 0; i < emitters.size(); i += 6) {
 			float px = emitters.getFloat(i), py = emitters.getFloat(i + 1), pz = emitters.getFloat(i + 2);
 			float dx = x - px, dy = y - py, dz = z - pz;
 			if (dx * dx + dy * dy + dz * dz < 1.0f
 					&& emitters.getFloat(i + 3) == r && emitters.getFloat(i + 4) == g && emitters.getFloat(i + 5) == b) return;
-			float d = px * px + py * py + pz * pz;
-			if (d > farthest) {
-				farthest = d;
-				replace = i;
-			}
 		}
-		if (emitters.size() < MAX_EMITTERS * 6) {
-			emitters.add(x);
-			emitters.add(y);
-			emitters.add(z);
-			emitters.add(r);
-			emitters.add(g);
-			emitters.add(b);
-		} else if (replace >= 0) {
-			emitters.set(replace, x);
-			emitters.set(replace + 1, y);
-			emitters.set(replace + 2, z);
-			emitters.set(replace + 3, r);
-			emitters.set(replace + 4, g);
-			emitters.set(replace + 5, b);
-		}
+
+		emitters.add(x);
+		emitters.add(y);
+		emitters.add(z);
+		emitters.add(r);
+		emitters.add(g);
+		emitters.add(b);
 	}
 
 	static String typeName(RenderType type) {
@@ -354,10 +365,12 @@ public final class EntityCapture {
 		private final TypeInfo info;
 		private TextureAtlasSprite[] bubbleSprites;
 		private TextureAtlasSprite suspendedSprite;
+		private TextureAtlasSprite dripSprite;
 		private boolean particle;
 		VertexConsumer delegate;
 		private final float[] vx = new float[4], vy = new float[4], vz = new float[4], vu = new float[4], vv = new float[4];
 		private int color0 = -1, light0;
+		private boolean hurt;
 		private float nx0, ny0, nz0;
 		private int n = -1;
 
@@ -376,6 +389,7 @@ public final class EntityCapture {
 			if (n == 0) {
 				color0 = -1;
 				light0 = 0;
+				hurt = false;
 			}
 		}
 
@@ -384,8 +398,33 @@ public final class EntityCapture {
 			n = -1;
 		}
 
+		private boolean mergeSkin(Quads q) {
+			SkinFace face = new SkinFace(vx[0], vy[0], vz[0], vx[2], vy[2], vz[2], vu[0], vv[0]);
+			boolean decal = info.skin == SkinLayer.DECAL;
+			int slot = q.info.size();
+			Integer previous = skinFaces.putIfAbsent(face, decal ? ~slot : slot);
+			if (previous == null || (previous < 0) == decal) return false;
+
+			skinFaces.remove(face);
+			int index = decal ? previous : ~previous;
+			int flags = q.info.getInt(index + 1);
+			int oldTexture = flags >>> 8 & 0xFFF;
+			int baseTexture = decal ? oldTexture : info.texIndex;
+			int layerTexture = decal ? info.texIndex : oldTexture;
+			flags = (flags & ~(0xFFF << 8)) | (baseTexture << 8) | FLAG_SKIN_LAYER;
+			if (hurt) flags |= FLAG_HURT;
+			q.info.set(index, 0xFF000000 | layerTexture);
+			q.info.set(index + 1, flags);
+			return true;
+		}
+
 		private void emitQuad() {
 			Quads q = info.target;
+			if (info.skin != SkinLayer.NONE && mergeSkin(q)) {
+				n = -1;
+				return;
+			}
+
 			float offset = 0;
 			if (info.bannerPattern) {
 
@@ -408,11 +447,20 @@ public final class EntityCapture {
 			q.info.add(color0);
 			int flags = (1 << 4) | (emissive ? FLAG_EMISSIVE : 0) | ((info.texIndex & 0xFFF) << 8)
 					| (((light0 >> 20) & 15) << 26);
+			if (info.crystalBeam) flags |= FLAG_CRYSTAL_BEAM;
+			if (!particle && hurt) flags |= FLAG_HURT;
 			if (particle) flags |= FLAG_PARTICLE | ((light0 >> 4) & 15);
 			if (isBubble()) flags |= FLAG_BUBBLE;
-			else if (matchesSprite(suspendedSprite)) flags |= FLAG_SUSPENDED_PARTICLE;
+			else if (matchesSprite(suspendedSprite) || isSpore()) flags |= FLAG_SUSPENDED_PARTICLE;
 			q.info.add(flags);
 			n = -1;
+		}
+
+		private boolean isSpore() {
+			if (!matchesSprite(dripSprite)) return false;
+
+			int green = color0 >> 8 & 255;
+			return green > (color0 >> 16 & 255) && green > (color0 & 255);
 		}
 
 		private boolean isBubble() {
@@ -439,6 +487,7 @@ public final class EntityCapture {
 			if (n == 0) {
 				color0 = color;
 				light0 = light;
+				hurt = (overlay >>> 16) == net.minecraft.client.renderer.texture.OverlayTexture.v(true);
 				nx0 = nx;
 				ny0 = ny;
 				nz0 = nz;
@@ -480,6 +529,7 @@ public final class EntityCapture {
 		@Override
 		public VertexConsumer setUv1(int u, int v) {
 			if (delegate != null) delegate.setUv1(u, v);
+			if (n == 0) hurt = v == net.minecraft.client.renderer.texture.OverlayTexture.v(true);
 			return this;
 		}
 

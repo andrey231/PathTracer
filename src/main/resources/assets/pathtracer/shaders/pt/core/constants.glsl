@@ -1,0 +1,27 @@
+const int PASS_TRACE_PRIMARY = 0;
+const int PASS_GATHER_DIFFUSE = 1;
+const int PASS_RESOLVE = 2;
+const int PASS_DIRECT_ONLY = 3;
+const int PASS_UPDATE_CACHE = 4;
+const int PASS_GATHER_SPECULAR = 5;
+const int PASS_FILTER_DIFFUSE = 6;
+const int PASS_FILTER_SPECULAR = 7;
+const int PASS_RR_INPUT = 8;
+const int PASS_RR_RESOLVE = 9;
+const int PASS_INTEGRATE_FOG = 10;
+const int PASS_RR_GATHER = 11;
+const int PASS_RR_UPSAMPLE = 12;
+const int PASS_TRAIN_RR_CACHE = 13;
+const int PASS_RR_CACHE_INPUT = 14;
+const int PASS_RR_CACHE_MISSES = 15;
+
+const uint FRAME_WORLD_CACHE = 1u;
+const uint FRAME_SAMPLE_GI_LIGHTS = 2u;
+const uint FRAME_SPECULAR_GI = 4u;
+const uint FRAME_DIFFUSE_GI = 8u;
+const uint FRAME_GI_DENOISE = 16u;
+const uint FRAME_SECOND_BOUNCE = 32u;
+const uint FRAME_RR_CACHE = 4096u;
+const uint FRAME_ISOLATE_MISSES = 8192u;
+const uint FRAME_UPSCALING = 16384u;
+const uint FRAME_HISTORY_VALID = 32768u;

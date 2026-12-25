@@ -15,9 +15,9 @@ layout(set = 0, binding = 5, scalar) uniform PtFrameUBO {
 	vec4  params;
 	uvec4 resolution;
 	uint64_t sectionsAddr;
-	uint64_t lightsAddr;
+	uint64_t cellLightsAddr;
 	uint64_t gridCellsAddr;
-	uint64_t gridIndicesAddr;
+	uint64_t reservedGridAddr;
 	vec4  cloudA;
 	vec4  cloudB;
 	mat4 previousProjection;
@@ -46,6 +46,16 @@ layout(set = 0, binding = 5, scalar) uniform PtFrameUBO {
 	uint64_t starsAddr;
 	vec4 waterFog;
 	vec2 waterWaveAnchor;
+	uint64_t fogAddress;
+	float cameraAltitude;
+	uint fogLayout;
+	uint64_t currentDiAddr;
+	uint64_t previousDiAddr;
+	uint64_t currentPathAddr;
+	uint64_t previousPathAddr;
+	vec4 endFlashUv;
+	vec4 endFlashSky;
+	vec4 jitter;
 } pt;
 
 #define PT_FLAG_EMISSIVE 1

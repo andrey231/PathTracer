@@ -1,5 +1,6 @@
 package dev.pathtracer.mc.mixin;
 
+import dev.pathtracer.core.render.DlssMode;
 import dev.pathtracer.core.render.NgxRayReconstruction;
 import dev.pathtracer.mc.Config.Denoiser;
 import dev.pathtracer.mc.HdrDisplay;
@@ -53,6 +54,19 @@ public abstract class VideoSettingsScreenMixin extends OptionsSubScreen {
 				.create(Component.translatable("pathtracer.diffuse_bounces"), (button, value) -> tracer.setDiffuseBounces(value));
 		bounces.setTooltip(Tooltip.create(Component.translatable("pathtracer.diffuse_bounces.tooltip")));
 		list.addSmall(rays, bounces);
+
+		var halfRes = pathtracer$toggle("half_res_rr_gi", tracer.halfResRrGiEnabled(), tracer::setHalfResRrGi);
+		halfRes.setTooltip(Tooltip.create(Component.translatable("pathtracer.half_res_rr_gi.tooltip")));
+		if (nvidiaAvailable) {
+			var dlss = CycleButton.builder(value -> Component.translatable(
+							"pathtracer.dlss." + value.name().toLowerCase(java.util.Locale.ROOT)), tracer.dlssMode())
+					.withValues(DlssMode.values())
+					.create(Component.literal("DLSS"), (button, value) -> tracer.setDlssMode(value));
+			dlss.setTooltip(Tooltip.create(Component.translatable("pathtracer.dlss.tooltip")));
+			list.addSmall(halfRes, dlss);
+		} else {
+			list.addBig(halfRes);
+		}
 	}
 
 	@Unique

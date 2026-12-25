@@ -1,9 +1,14 @@
 {
+  "pathtracer.dlss.dlaa": "DLAA",
+  "pathtracer.dlss.quality": "Quality",
+  "pathtracer.dlss.balanced": "Balanced",
+  "pathtracer.dlss.performance": "Performance",
+  "pathtracer.dlss.tooltip": "Requires NVIDIA denoising with diffuse GI or reflections. DLAA keeps native resolution.",
   "pathtracer.shaderpacks": "Shader Packs",
   "pathtracer.shaderpacks.off": "Off",
   "pathtracer.shaderpacks.off.description": "Use the standard Minecraft renderer",
   "pathtracer.shaderpacks.builtin": "Built-in",
-  "pathtracer.shaderpacks.builtin.description": "Default Path Tracer shaders",
+  "pathtracer.shaderpacks.builtin.description": "Default LuxelWave shaders",
   "pathtracer.shaderpacks.folder_error": "Could not open the shader pack folder",
   "pathtracer.shaderpacks.compile_error": "Shader pack error: %s",
   "pathtracer.shaderpacks.settings": "Shader Settings",
@@ -13,7 +18,7 @@
   "pathtracer.shaderpacks.settings.apply": "Apply",
   "pathtracer.shaderpacks.settings.saved": "Shader settings saved",
   "pathtracer.shaderpacks.settings.invalid": "Invalid value for %s",
-  "pathtracer.hdr": "HDR (Path Tracer)",
+  "pathtracer.hdr": "HDR (LuxelWave)",
   "pathtracer.hdr.tooltip": "Use HDR output on a compatible display.",
   "pathtracer.hdr.unavailable": "The current display exposes no Vulkan HDR mode. Enable HDR at the system level and check display support. SDR remains active until a compatible mode is available.",
   "pathtracer.graphics": "Path Tracing",
@@ -25,6 +30,8 @@
   "pathtracer.denoiser.nvidia": "NVIDIA",
   "pathtracer.diffuse_rays": "Diffuse Rays",
   "pathtracer.diffuse_rays.tooltip": "Maximum rays per lighting sample. Bright surfaces use fewer rays.",
+  "pathtracer.half_res_rr_gi": "Half-res GI for NVIDIA RR",
+  "pathtracer.half_res_rr_gi.tooltip": "Trace one diffuse sample per 2×2 pixels. Improves performance but small lighting details may flicker.",
   "pathtracer.diffuse_bounces": "Diffuse Bounces",
   "pathtracer.diffuse_bounces.tooltip": "The second bounce uses the world-space GI cache."
 }

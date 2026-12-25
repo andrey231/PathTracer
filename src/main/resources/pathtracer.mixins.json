@@ -7,6 +7,7 @@
 		"FrontendGpuDeviceAccessor",
 		"GameRendererMixin",
 		"HudMixin",
+		"LoadingOverlayMixin",
 		"LevelRendererMixin",
 		"OptionsScreenMixin",
 		"RenderTypeFeatureRendererMixin",

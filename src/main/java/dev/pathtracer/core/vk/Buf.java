@@ -34,6 +34,11 @@ public final class Buf implements AutoCloseable {
 		return create(ctx, size, usage, 0, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
 	}
 
+	public static Buf readback(VkCtx ctx, long size) {
+		return create(ctx, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
+	}
+
 	public static Buf staging(VkCtx ctx, long size) {
 		return create(ctx, size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
 				VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
