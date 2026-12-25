@@ -28,12 +28,17 @@ def check(path, required, prefixes):
                 continue
             if ".." in name.split("/") or not name.startswith(prefixes) or name.endswith((".dll", ".exe", ".jar", ".so")):
                 raise ValueError(f"Unexpected release file {name}")
+        license_entry = "META-INF/LICENSE" if path == jar else "LICENSE"
+        if archive.read(license_entry) != (root / "LICENSE").read_bytes():
+            raise ValueError(f"Incorrect license in {path}")
         if path == jar:
             manifest = json.loads(archive.read("fabric.mod.json"))
             if manifest["version"] != version or manifest["environment"] != "client":
                 raise ValueError("Invalid Fabric metadata")
             if manifest["id"] != "pathtracer" or manifest["name"] != "LuxelWave":
                 raise ValueError("Unexpected Fabric ID or display name")
+            if manifest.get("license") != "MPL-2.0":
+                raise ValueError("Unexpected Fabric license")
             archive.read(manifest["icon"])
             for mode in ("srgb", "scrgb"):
                 archive.read(f"assets/pathtracer/luts/aces2-{mode}.rgba16f.gz")
@@ -53,8 +58,8 @@ def main():
         if any(name.startswith("dev/pathtracer/mc/compat/") and "Probes" in name for name in archive.namelist()):
             raise ValueError("Unexpected test probes in release")
     shaders = {p.relative_to(root / "VOLT").as_posix() for p in (root / "VOLT/shaders").rglob("*.glsl")}
-    check(volt, {"pack.json", "pack.png", pack["options_file"], *pack["entry_points"].values(), *shaders},
-          ("pack.json", "pack.png", "options.glsl", "shaders/"))
+    check(volt, {"LICENSE", "pack.json", "pack.png", pack["options_file"], *pack["entry_points"].values(), *shaders},
+          ("LICENSE", "pack.json", "pack.png", "options.glsl", "shaders/"))
     install = docs.read_text(encoding="utf-8-sig")
     if jar.name not in install or volt.name not in install:
         raise ValueError("Update docs/RELEASE.md before publishing")

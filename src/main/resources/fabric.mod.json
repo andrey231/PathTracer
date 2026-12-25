@@ -5,7 +5,7 @@
 	"name": "LuxelWave",
 	"description": "Real-time path tracing for Minecraft Java on the Vulkan backend (NVIDIA RTX, ray query).",
 	"icon": "assets/pathtracer/shaderpacks/default/pack.png",
-	"license": "All-Rights-Reserved",
+	"license": "MPL-2.0",
 	"environment": "client",
 	"entrypoints": {
 		"client": [

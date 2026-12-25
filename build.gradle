@@ -47,6 +47,12 @@ dependencies {
 	// LWJGL (vulkan, vma, shaderc) comes with Minecraft itself (Я1).
 }
 
+tasks.withType(Jar).configureEach {
+	from('LICENSE') {
+		into 'META-INF'
+	}
+}
+
 tasks.named('jar') {
 	exclude 'dev/pathtracer/tools/**'
 	from('docs/RELEASE.md') {

@@ -2,7 +2,7 @@
 
 Client-side Fabric mod for Minecraft Java Edition 26.3. The renderer uses Vulkan ray queries for primary visibility, shadows, diffuse global illumination and reflections.
 
-[Download LuxelWave 0.1.0-beta.4](https://github.com/andrey231/PathTracer/releases/tag/v0.1.0-beta.4) · [VOLT screenshots](https://github.com/andrey231/VOLT#screenshots)
+[Download LuxelWave 0.1.0-beta.5](https://github.com/andrey231/PathTracer/releases/tag/v0.1.0-beta.5) · [VOLT screenshots](https://github.com/andrey231/VOLT#screenshots)
 
 ## Requirements
 
@@ -125,3 +125,7 @@ Use `gradlew.bat genSources` for IDE sources. To compare the in-game screenshot 
 ```powershell
 python tools/capture_minecraft_window.py path/to/endpoint.json build/minecraft-window.png
 ```
+
+## License
+
+LuxelWave is licensed under the [Mozilla Public License 2.0](LICENSE) (MPL-2.0).
