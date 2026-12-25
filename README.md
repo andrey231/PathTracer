@@ -12,7 +12,6 @@ Client-side Fabric mod for Minecraft Java Edition 26.3. The renderer uses Vulkan
 | Minecraft | Java Edition 26.3, Vulkan backend |
 | Java | JDK 25 |
 | Fabric | Loader 0.20.1, Fabric API 0.168.0+26.3 |
-| GPU | NVIDIA GeForce RTX 5090 |
 
 The renderer requires an NVIDIA GPU with Vulkan acceleration structure and ray query support. Installing Iris disables tracing. HDR output requires an scRGB-capable display configuration.
 
