@@ -21,6 +21,7 @@ public final class LightGrid implements AutoCloseable {
 
 	public static final int MAX_PER_CELL = 64;
 	private static final long MIN_REBUILD_NANOS = 250_000_000L;
+	private static final long LOCAL_REBUILD_NANOS = 25_000_000L;
 	private static final int UPLOAD_BYTES_PER_FRAME = 2 << 20;
 	private static final int COPY_CHUNK_BYTES = 256 << 10;
 	private static final long UPLOAD_BUDGET_NANOS = 700_000L;
@@ -65,6 +66,8 @@ public final class LightGrid implements AutoCloseable {
 	});
 
 	private boolean dirty = true;
+	private boolean localDirty;
+	private int localRevision;
 	private int builtCamX = Integer.MIN_VALUE, builtCamY, builtCamZ, builtRadius, builtAnchorX, builtAnchorY, builtAnchorZ;
 
 	private final java.util.concurrent.atomic.AtomicReference<Grid> ready = new java.util.concurrent.atomic.AtomicReference<>();
@@ -86,11 +89,16 @@ public final class LightGrid implements AutoCloseable {
 		this.ring = ring;
 	}
 
-	public void setSectionLights(long sectionKey, int[] lights) {
+	public void setSectionLights(long sectionKey, int[] lights, boolean nearby) {
 		int[] old = lights.length == 0 ? bySection.remove(sectionKey) : bySection.put(sectionKey, lights);
 		if ((old != null || lights.length != 0) && !java.util.Arrays.equals(old, lights)) {
 			dirty = true;
 			lightRevision++;
+
+			if (nearby && current != null) {
+				localDirty = true;
+				localRevision = lightRevision;
+			}
 		}
 	}
 
@@ -98,6 +106,8 @@ public final class LightGrid implements AutoCloseable {
 		worldEpoch++;
 		lightRevision++;
 		bySection.clear();
+		localDirty = false;
+		localRevision = lightRevision;
 		dirty = true;
 		current = null;
 		Grid old = ready.getAndSet(null);
@@ -110,7 +120,10 @@ public final class LightGrid implements AutoCloseable {
 				|| anchorX != builtAnchorX || anchorY != builtAnchorY || anchorZ != builtAnchorZ;
 		if (!moved && !dirty) return;
 		long now = System.nanoTime();
-		if (building || now - lastStart < MIN_REBUILD_NANOS) return;
+		long interval = localDirty ? LOCAL_REBUILD_NANOS : MIN_REBUILD_NANOS;
+		if (building || now - lastStart < interval) return;
+
+		localDirty = false;
 		building = true;
 		lastStart = now;
 		dirty = false;
@@ -251,6 +264,12 @@ public final class LightGrid implements AutoCloseable {
 	public void upload(int ax, int ay, int az) {
 		if (current != null && !matches(current, ax, ay, az)) current = null;
 		if (uploading != null && !matches(uploading, ax, ay, az)) cancelUpload();
+		Grid pending = ready.get();
+		if (uploading != null && pending != null && matches(pending, ax, ay, az)
+				&& uploading.lightRevision < localRevision && pending.lightRevision >= localRevision) {
+			cancelUpload();
+		}
+
 		if (uploading == null && ready.get() != null && (spareBuffer == null || ring.completed() >= spareLastFrame)) {
 			Grid g = ready.getAndSet(null);
 			if (g != null) {
@@ -273,8 +292,11 @@ public final class LightGrid implements AutoCloseable {
 				if (spareBuffer != null) spareBuffer.close();
 				spareBuffer = grown;
 			}
-			int budget = UPLOAD_BYTES_PER_FRAME;
-			while (uploadPart < 2 && budget > 0 && System.nanoTime() - started < UPLOAD_BUDGET_NANOS) {
+			boolean local = current != null && current.lightRevision < localRevision;
+			int budget = local ? 4 * UPLOAD_BYTES_PER_FRAME : UPLOAD_BYTES_PER_FRAME;
+			long deadline = started + (local ? 2 * UPLOAD_BUDGET_NANOS : UPLOAD_BUDGET_NANOS);
+
+			while (uploadPart < 2 && budget > 0 && System.nanoTime() < deadline) {
 				ByteBuffer data = uploadPart == 0 ? uploading.lights : uploading.cells;
 				long offset = uploadPart == 0 ? 0 : uploadCells;
 				int size = Math.min(Math.min(budget, COPY_CHUNK_BYTES), data.remaining() - uploadOffset);

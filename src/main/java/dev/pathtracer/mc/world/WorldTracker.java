@@ -90,6 +90,7 @@ public final class WorldTracker implements AutoCloseable {
 		generation.put(key, ++nextGeneration);
 		farDirty.remove(key);
 		if (dirty.add(key)) candidatesStale = true;
+		if (playerChanged && nearby(key, lastCamSX, lastCamSY, lastCamSZ)) lastSortNanos = 0;
 	}
 
 	public void onChunkLoad(ClientLevel lvl, LevelChunk chunk) {
@@ -118,7 +119,7 @@ public final class WorldTracker implements AutoCloseable {
 			farDirty.remove(key);
 			generation.remove(key);
 			accel.remove(key);
-			lights.setSectionLights(key, NO_LIGHTS);
+			lights.setSectionLights(key, NO_LIGHTS, false);
 		}
 	}
 
@@ -189,7 +190,7 @@ public final class WorldTracker implements AutoCloseable {
 				r.mesh.close();
 				continue;
 			}
-			lights.setSectionLights(r.key, r.mesh.lights);
+			lights.setSectionLights(r.key, r.mesh.lights, nearby(r.key, camSX, camSY, camSZ));
 			accel.submit(r.key, r.mesh);
 		}
 
@@ -240,7 +241,7 @@ public final class WorldTracker implements AutoCloseable {
 			if (index < 0 || index >= chunk.getSections().length) continue;
 			LevelChunkSection section = chunk.getSection(index);
 			if (section.hasOnlyAir()) {
-				lights.setSectionLights(key, NO_LIGHTS);
+				lights.setSectionLights(key, NO_LIGHTS, nearby(key, camSX, camSY, camSZ));
 				accel.remove(key);
 				continue;
 			}
@@ -262,6 +263,10 @@ public final class WorldTracker implements AutoCloseable {
 				}
 			});
 		}
+	}
+
+	private static boolean nearby(long key, int x, int y, int z) {
+		return Math.abs(SectionPos.x(key) - x) <= 1 && Math.abs(SectionPos.y(key) - y) <= 1 && Math.abs(SectionPos.z(key) - z) <= 1;
 	}
 
 	private void orderCandidates(int x, int y, int z, int radius) {
