@@ -1,3 +1,17 @@
+uint entityMotion(Hit h) {
+	SectionEntry e = section(h.entry);
+	uint base = quadIndex(e, h.geom, h.prim) * 4u;
+	ivec3 corners = triCorners(h.prim);
+	Positions previous = Positions(e.addr + uint64_t(e.quadCount) * 88ul);
+	vec3 position = previous.p[base + uint(corners.x)] * (1.0 - h.bary.x - h.bary.y)
+			+ previous.p[base + uint(corners.y)] * h.bary.x + previous.p[base + uint(corners.z)] * h.bary.y;
+	vec4 projected = pt.previousProjection * vec4(position, 1.0);
+	if (projected.w <= 0.0) return 0u;
+	vec2 pixel = (projected.xy / projected.w * 0.5 + 0.5) * vec2(pt.resolution.xy);
+	vec2 delta = pixel - (vec2(gl_GlobalInvocationID.xy) + 0.5 + pt.jitter.xy);
+	return packHalf2x16(clamp(delta, vec2(-16384), vec2(16384)));
+}
+
 SurfacePixel traceScene(vec3 orig, vec3 dir, float angle) {
 	primaryPixelAngle = angle;
 	SurfacePixel result = SurfacePixel(vec4(0), uvec4(0), vec4(0), uvec4(0));
@@ -37,6 +51,9 @@ SurfacePixel traceScene(vec3 orig, vec3 dir, float angle) {
 			result.directDepth.rgb = underwaterSkyFloor(s, ng, flags, result.directDepth.rgb);
 		}
 		result.guides = uvec4(packSnorm4x8(vec4(ng, 0)), packSnorm4x8(vec4(s.normal, 0)), key, 0u);
+		if (dynamicSurface && (pt.resolution.w & FRAME_RR_MOTION) != 0u) {
+			result.guides.z = entityMotion(h);
+		}
 		result.diffuse = vec4(s.albedo * (1.0 - s.metallic) * s.ao * (1.0 - s.f0), dynamicSurface ? 0.0 : 1.0);
 		vec4 specular = vec4(s.f0, s.roughness);
 		bool water = (flags & MATERIAL_WATER) != 0u;

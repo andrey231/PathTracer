@@ -149,7 +149,16 @@ public final class TraceRenderer implements AutoCloseable {
 	}
 
 	public void setShader(ByteBuffer spirv) {
-		pipelines.install(spirv);
+		prepareShader(spirv);
+		publishShader();
+	}
+
+	public void prepareShader(ByteBuffer spirv) {
+		pipelines.prepare(spirv);
+	}
+
+	public void publishShader() {
+		pipelines.publish();
 		resetWorldCache();
 	}
 

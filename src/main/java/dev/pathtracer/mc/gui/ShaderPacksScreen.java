@@ -8,6 +8,7 @@ import dev.pathtracer.mc.pack.ShaderPack;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.ObjectSelectionList;
+import net.minecraft.client.gui.screens.LoadingOverlay;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.renderer.RenderPipelines;
@@ -15,6 +16,7 @@ import net.minecraft.client.renderer.texture.DynamicTexture;
 import net.minecraft.network.chat.CommonComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.packs.resources.ReloadInstance;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -25,6 +27,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 
 public final class ShaderPacksScreen extends Screen {
 	private static final Identifier BUILTIN_ICON = Identifier.fromNamespaceAndPath("pathtracer", "shaderpacks/default/pack.png");
@@ -53,6 +56,7 @@ public final class ShaderPacksScreen extends Screen {
 			selection = tracer.shadersEnabled() ? tracer.selectedShaderPack() : null;
 			initialized = true;
 		}
+		Component previousError = error;
 		packs = addRenderableWidget(new PackList());
 		packs.add(new PackRow(null, Component.translatable("pathtracer.shaderpacks.off"),
 				Component.translatable("pathtracer.shaderpacks.off.description"), new Icon(OFF_ICON, 32, 32)));
@@ -60,6 +64,7 @@ public final class ShaderPacksScreen extends Screen {
 				Component.translatable("pathtracer.shaderpacks.builtin.description"), new Icon(BUILTIN_ICON, 32, 32)));
 		loadExternalPacks();
 		packs.centerSelection();
+		error = previousError;
 		int buttonWidth = Math.min(140, (width - 32) / 3);
 		addRenderableWidget(Button.builder(Component.translatable("pack.openFolder"), button -> openFolder())
 				.bounds(width / 2 - buttonWidth * 3 / 2 - 6, height - 27, buttonWidth, 20).build());
@@ -137,16 +142,44 @@ public final class ShaderPacksScreen extends Screen {
 		}
 	}
 
+	private record PackReload(CompletableFuture<Void> done) implements ReloadInstance {
+		@Override
+		public float getActualProgress() {
+			return done.isDone() ? 1.0f : PathTracer.get().packSwitchProgress();
+		}
+	}
+
 	private void apply() {
+		if (minecraft.gui.overlay() != null) return;
+
 		PackRow row = packs.getSelected();
-		if (row != null) {
-			String failure = PathTracer.get().selectShaderPack(row.id);
-			if (failure != null) {
-				error = Component.translatable("pathtracer.shaderpacks.compile_error", failure.lines().findFirst().orElse(""));
+		if (row == null) {
+			onClose();
+			return;
+		}
+
+		error = null;
+		var reload = new PackReload(PathTracer.get().selectShaderPack(row.id));
+		if (reload.isDone() && !reload.done().isCompletedExceptionally()) {
+			onClose();
+			return;
+		}
+
+		minecraft.gui.setOverlay(new LoadingOverlay(minecraft, reload, failure -> {
+			if (failure.isEmpty()) {
+				onClose();
 				return;
 			}
-		}
-		onClose();
+
+			Throwable cause = failure.get();
+
+			while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+				cause = cause.getCause();
+			}
+
+			String message = Objects.toString(cause.getMessage(), cause.toString());
+			error = Component.translatable("pathtracer.shaderpacks.compile_error", message.lines().findFirst().orElse(""));
+		}, true));
 	}
 
 	@Override

@@ -18,6 +18,7 @@ final class TracePipelines implements AutoCloseable {
 	private final FrameRing ring;
 	private final long layout;
 	private long[] pipelines;
+	private long[] prepared;
 	private volatile int completedPasses;
 
 	TracePipelines(VkCtx ctx, FrameRing ring, long layout) {
@@ -34,7 +35,7 @@ final class TracePipelines implements AutoCloseable {
 		return (float) completedPasses / PASS_COUNT;
 	}
 
-	void install(ByteBuffer spirv) {
+	void prepare(ByteBuffer spirv) {
 		completedPasses = 0;
 		long[] replacement = new long[PASS_COUNT];
 
@@ -54,9 +55,14 @@ final class TracePipelines implements AutoCloseable {
 			}
 		}
 
+		prepared = replacement;
+	}
+
+	void publish() {
 		long[] old = pipelines;
 		if (old != null) ring.retire(() -> destroy(old));
-		pipelines = replacement;
+		pipelines = prepared;
+		prepared = null;
 	}
 
 	private void build(MemoryStack stack, long module, long[] replacement) {
@@ -91,6 +97,7 @@ final class TracePipelines implements AutoCloseable {
 
 	@Override
 	public void close() {
+		if (prepared != null) destroy(prepared);
 		if (pipelines != null) destroy(pipelines);
 	}
 }

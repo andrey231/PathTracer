@@ -53,6 +53,7 @@ final class FrameUniformWriter {
 		if ((f.rrProfileMask & 64) != 0) flags |= FRAME_ISOLATE_MISSES;
 		if (mode != DlssMode.DLAA) flags |= FRAME_UPSCALING;
 		if (historyValid) flags |= FRAME_HISTORY_VALID;
+		if (rr) flags |= FRAME_RR_MOTION;
 
 		u.resolution(mode.inputSize(f.width), mode.inputSize(f.height), f.hdr ? 1 : 0, flags);
 		u.jitter(mode.jitter(index, 2), mode.jitter(index, 3), mode.jitter(index - 1, 2), mode.jitter(index - 1, 3));

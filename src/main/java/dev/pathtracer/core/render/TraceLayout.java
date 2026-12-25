@@ -17,6 +17,7 @@ final class TraceLayout {
 	static final int FRAME_ISOLATE_MISSES = 8192;
 	static final int FRAME_UPSCALING = 16384;
 	static final int FRAME_HISTORY_VALID = 32768;
+	static final int FRAME_RR_MOTION = 65536;
 
 	private TraceLayout() {}
 }

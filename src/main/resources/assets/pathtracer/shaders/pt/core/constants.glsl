@@ -25,3 +25,4 @@ const uint FRAME_RR_CACHE = 4096u;
 const uint FRAME_ISOLATE_MISSES = 8192u;
 const uint FRAME_UPSCALING = 16384u;
 const uint FRAME_HISTORY_VALID = 32768u;
+const uint FRAME_RR_MOTION = 65536u;

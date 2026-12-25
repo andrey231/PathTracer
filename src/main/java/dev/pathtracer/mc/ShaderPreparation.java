@@ -33,6 +33,10 @@ final class ShaderPreparation {
 	}
 
 	static CompletableFuture<PreparedShader> prepare(Path dir, Config config, String id, boolean initial, Executor executor) {
+		return prepare(dir, config, id, initial, initial, executor);
+	}
+
+	static CompletableFuture<PreparedShader> prepare(Path dir, Config config, String id, boolean initial, boolean allowFallback, Executor executor) {
 		var requested = new LinkedHashMap<>(config.optionsFor(id));
 		var zip = new LinkedHashMap<>(config.optionsFor(id + ".zip"));
 		var builtin = new LinkedHashMap<>(config.optionsFor("builtin"));
@@ -45,7 +49,7 @@ final class ShaderPreparation {
 				ShaderPack candidate = read(dir, id);
 				return compile(candidate, candidate.id.equals(id) ? requested : zip, lut, hdrLut, null);
 			} catch (Exception e) {
-				if (!initial || id.equals("builtin")) throw new CompletionException(e);
+				if (!allowFallback || id.equals("builtin")) throw new CompletionException(e);
 
 				try {
 					return compile(ShaderPack.builtin(), builtin, lut, hdrLut, e.toString());

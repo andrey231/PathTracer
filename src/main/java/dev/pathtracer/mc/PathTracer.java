@@ -96,6 +96,8 @@ public final class PathTracer {
 	private String startupPackId;
 	private boolean warmedFrameResources;
 	private boolean resourceReload;
+	private boolean switchingPack;
+	private long switchStarted;
 	private volatile long startupStarted;
 	private int reportedProgress;
 	private volatile boolean shaderPrepared;
@@ -203,6 +205,8 @@ public final class PathTracer {
 	}
 
 	private void renderTracedWorld(GameRenderer gameRenderer) {
+		if (switchingPack) return;
+
 		pollKeys();
 		watchSources();
 		if (state == State.UNINITIALIZED) {
@@ -311,7 +315,7 @@ public final class PathTracer {
 					frame.endFlash.set(flash.getXAngle(), flash.getYAngle(), intensity);
 				}
 			}
-			entities.upload(cb, slot, capture, !noEntities, ax, ay, az);
+			entities.upload(cb, slot, capture, !noEntities, frame.rayReconstruction, ax, ay, az);
 			prof.end(pDynamic);
 			prof.begin(pTlas);
 			long tlas = entities.buildTlas(cb, slot, ax, ay, az);
@@ -358,7 +362,7 @@ public final class PathTracer {
 	}
 
 	void warmStartupRenderer(Minecraft client) {
-		if (client.level != null || !config.enabled || resourceReload) return;
+		if (client.level != null || !config.enabled || resourceReload || switchingPack) return;
 		if (state == State.UNINITIALIZED) {
 			prepareStartupShader();
 			if (startupShader.isDone()) bootstrap();
@@ -456,13 +460,14 @@ public final class PathTracer {
 
 	private void installPreparedShader(PreparedShader prepared) {
 		buildPipelines(prepared);
+		renderer.publishShader();
 		pack = prepared.pack();
 	}
 
 	private void buildPipelines(PreparedShader prepared) {
 		ByteBuffer code = MemoryUtil.memAlloc(prepared.spirv().length);
 		try {
-			renderer.setShader(code.put(prepared.spirv()).flip());
+			renderer.prepareShader(code.put(prepared.spirv()).flip());
 		} finally {
 			MemoryUtil.memFree(code);
 		}
@@ -527,6 +532,7 @@ public final class PathTracer {
 			pendingAtlases.clear();
 			pipelineBuild = CompletableFuture.runAsync(() -> buildPipelines(prepared), prepare);
 			return pipelineBuild.thenRunAsync(() -> {
+				renderer.publishShader();
 				pack = prepared.pack();
 				if (prepared.fallbackReason() != null) {
 					config.pack = "builtin";
@@ -579,19 +585,69 @@ public final class PathTracer {
 		return config.pack == null ? "builtin" : config.pack;
 	}
 
-	public String selectShaderPack(String id) {
-		if (id == null) {
-			setEnabled(false);
-			return null;
+	public float packSwitchProgress() {
+		if (!switchingPack) return 1.0f;
+
+		if (pipelineBuild == null || renderer == null) {
+			float elapsed = (System.nanoTime() - switchStarted) * 1.0e-9f;
+			return 0.05f + 0.35f * elapsed / (elapsed + 10.0f);
 		}
-		String previous = config.pack;
-		config.pack = id;
-		if (state == State.ACTIVE && (pack == null || !id.equals(pack.id)) && !loadPack(false)) {
-			config.pack = previous;
-			return packError;
+
+		return 0.4f + 0.6f * renderer.pipelineProgress();
+	}
+
+	public CompletableFuture<Void> selectShaderPack(String id) {
+		if (switchingPack || resourceReload) {
+			return CompletableFuture.failedFuture(new IllegalStateException("Reload already in progress"));
 		}
-		setEnabled(true);
-		return null;
+
+		if (id == null || (state == State.ACTIVE && pack != null && id.equals(pack.id))) {
+			setEnabled(id != null);
+			return CompletableFuture.completedFuture(null);
+		}
+
+		if (state == State.UNSUPPORTED) {
+			return CompletableFuture.failedFuture(new IllegalStateException(unsupportedReason));
+		}
+
+		switchStarted = System.nanoTime();
+		switchingPack = true;
+		Executor worker = ForkJoinPool.commonPool();
+		Minecraft client = Minecraft.getInstance();
+		boolean initial = state == State.UNINITIALIZED;
+
+		return ShaderPreparation.prepare(shaderPackDirectory(), config, id, initial, false, worker)
+				.thenComposeAsync(prepared -> {
+					if (initial) {
+						startupPackId = id;
+						startupShader = CompletableFuture.completedFuture(prepared);
+						return bootstrap(worker, client);
+					}
+
+					pipelineBuild = CompletableFuture.runAsync(() -> buildPipelines(prepared), worker);
+					return pipelineBuild.thenRunAsync(() -> {
+						renderer.publishShader();
+						pack = prepared.pack();
+					}, client);
+				}, client)
+				.thenRunAsync(() -> {
+					if (state != State.ACTIVE) throw new IllegalStateException(unsupportedReason);
+
+					config.pack = id;
+					packError = null;
+					setEnabled(true);
+					PathTracerClient.LOGGER.info("[pathtracer] switched to shader pack '{}'", pack.name);
+				}, client)
+				.whenCompleteAsync((ignored, failure) -> {
+					switchingPack = false;
+
+					if (state == State.ACTIVE) pipelineBuild = null;
+
+					if (failure != null) {
+						packError = failure.toString();
+						PathTracerClient.LOGGER.error("Failed to switch to shader pack {}", id, failure);
+					}
+				}, client);
 	}
 
 	public static ShaderPack readShaderPack(String id) throws java.io.IOException {
@@ -778,7 +834,7 @@ public final class PathTracer {
 	}
 
 	public void reloadPack() {
-		if (state == State.ACTIVE) loadPack();
+		if (state == State.ACTIVE && !switchingPack) loadPack();
 	}
 
 	public void startFrameBenchmark() {

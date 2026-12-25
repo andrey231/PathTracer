@@ -13,6 +13,7 @@ final class EntityGeometry implements AutoCloseable {
 	private static final int[] MASKS = {
 			AccelManager.MASK_CASTERS, AccelManager.MASK_NON_CASTERS, AccelManager.MASK_SHADOW_ONLY
 	};
+	private final EntityMotion motion = new EntityMotion();
 	private final AccelManager accel;
 	private final DynamicBlas casters;
 	private final DynamicBlas overlays;
@@ -33,7 +34,9 @@ final class EntityGeometry implements AutoCloseable {
 		playerShadow.prepareCapacity(256);
 	}
 
-	void upload(VkCommandBuffer cb, int slot, EntityCapture capture, boolean enabled, int ax, int ay, int az) {
+	void upload(VkCommandBuffer cb, int slot, EntityCapture capture, boolean enabled, boolean reconstruction, int ax, int ay, int az) {
+		if (!enabled || !reconstruction || capture.casters.count() == 0) motion.clear();
+
 		if (!enabled) {
 			for (DynamicBlas layer : layers) {
 				layer.build(cb, slot, 0);
@@ -42,9 +45,9 @@ final class EntityGeometry implements AutoCloseable {
 			return;
 		}
 
-		uploadLayer(cb, slot, casters, capture.casters, capture, ax, ay, az);
-		uploadLayer(cb, slot, overlays, capture.nonCasters, capture, ax, ay, az);
-		uploadLayer(cb, slot, playerShadow, capture.playerShadow, capture, ax, ay, az);
+		uploadLayer(cb, slot, casters, capture.casters, capture, reconstruction ? motion : null, ax, ay, az);
+		uploadLayer(cb, slot, overlays, capture.nonCasters, capture, null, ax, ay, az);
+		uploadLayer(cb, slot, playerShadow, capture.playerShadow, capture, null, ax, ay, az);
 	}
 
 	long buildTlas(VkCommandBuffer cb, int slot, int ax, int ay, int az) {
@@ -62,7 +65,7 @@ final class EntityGeometry implements AutoCloseable {
 	}
 
 	private static void uploadLayer(VkCommandBuffer cb, int slot, DynamicBlas blas, EntityCapture.Quads q, EntityCapture capture,
-			int ax, int ay, int az) {
+			EntityMotion motion, int ax, int ay, int az) {
 		int n = Math.min(q.count(), AccelManager.MAX_QUADS);
 
 		if (n == 0) {
@@ -83,6 +86,8 @@ final class EntityGeometry implements AutoCloseable {
 		MemoryUtil.memFloatBuffer(p, n * 8).put(q.uv.elements(), 0, n * 8);
 		p += (long) n * 32;
 		MemoryUtil.memIntBuffer(p, n * 2).put(q.info.elements(), 0, n * 2);
+		if (motion != null) motion.upload(capture, n, p + (long) n * 8);
+
 		blas.build(cb, slot, n);
 	}
 

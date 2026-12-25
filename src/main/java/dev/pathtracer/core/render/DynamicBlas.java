@@ -85,7 +85,7 @@ public final class DynamicBlas implements AutoCloseable {
 		ring.retire(data[slot]);
 		ring.retire(blasBuf[slot]);
 		ring.retire(scratch[slot]);
-		data[slot] = Buf.dynamic(ctx, (long) cap * (SectionMeshData.POS_BYTES + SectionMeshData.FLOAT_UV_BYTES + SectionMeshData.INFO_BYTES),
+		data[slot] = Buf.dynamic(ctx, (long) cap * (2 * SectionMeshData.POS_BYTES + SectionMeshData.FLOAT_UV_BYTES + SectionMeshData.INFO_BYTES),
 				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR);
 		try (MemoryStack stack = MemoryStack.stackPush()) {
 			VkAccelerationStructureGeometryKHR.Buffer geo = VkAccelerationStructureGeometryKHR.calloc(1, stack).sType$Default()

@@ -88,7 +88,10 @@ void writeRayReconstruction(ivec2 pixel, SurfacePixel surface) {
 	vec4 centerRay = pt.invViewProj * vec4(0.0, 0.0, 0.5, 1.0);
 	vec3 cameraForward = normalize(centerRay.xyz / centerRay.w);
 	vec2 motion = vec2(0);
-	if ((pt.resolution.w & FRAME_HISTORY_VALID) != 0u) {
+	bool validHistory = (pt.resolution.w & FRAME_HISTORY_VALID) != 0u;
+	if (validHistory && depth > 0.0 && surface.diffuse.a == 0.0) {
+		motion = unpackHalf2x16(surface.guides.z);
+	} else if (validHistory) {
 		vec3 pos = direction * viewDepth + (depth > 0.0 ? pt.previousCamera.xyz : vec3(0));
 		vec4 previous = pt.previousProjection * vec4(pos, 1.0);
 		if (previous.w > 0.0) {
