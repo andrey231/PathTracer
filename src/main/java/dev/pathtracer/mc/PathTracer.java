@@ -568,7 +568,7 @@ public final class PathTracer {
 	}
 
 	public static Path shaderPackDirectory() {
-		return Minecraft.getInstance().gameDirectory.toPath().resolve("shaderpacks").resolve("pathtracer");
+		return Minecraft.getInstance().gameDirectory.toPath().resolve("shaderpacks");
 	}
 
 	public boolean shadersEnabled() {

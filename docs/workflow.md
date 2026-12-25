@@ -21,7 +21,7 @@ Frame uniforms use the scalar-layout `PtFrameUBO` declaration in `shaders/pt/api
 
 The compute entry point in `shaders/core/trace.comp` includes the internal modules under `shaders/pt/core/` in dependency order. The `pt/` prefix resolves from the mod classpath. Pack includes such as `shaders/atmosphere/fog.glsl` resolve from the root of the pack. The development source watcher follows the same include graph as the compiler.
 
-Full build logs and last JSON reports stay in ignored `.local/checks/` across Gradle clean. The source fingerprint covers mod sources, build scripts and VOLT shader inputs. It cannot certify the running client, installed ZIP, driver or world. Check the loaded versions before reusing a result. A successful build does not install or publish artifacts. The local VOLT destination is `run/shaderpacks/pathtracer/`.
+Full build logs and last JSON reports stay in ignored `.local/checks/` across Gradle clean. The source fingerprint covers mod sources, build scripts and VOLT shader inputs. It cannot certify the running client, installed ZIP, driver or world. Check the loaded versions before reusing a result. A successful build does not install or publish artifacts. The local VOLT destination is `run/shaderpacks/`.
 
 ## Live comparison
 

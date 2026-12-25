@@ -22,7 +22,7 @@ The renderer requires an NVIDIA GPU with Vulkan acceleration structure and ray q
 3. Select Vulkan as the graphics backend or pass `--graphicsBackend vulkan` as a game argument.
 4. Start the client. Initial resource loading includes shader compilation and GPU resource allocation.
 
-The mod includes a default shader pack. To install [VOLT](https://github.com/andrey231/VOLT) or another Pack API v1 implementation, place its ZIP or directory in `shaderpacks/pathtracer/`. Select the pack under **Options в†’ Shader Packs** and confirm with **Done**.
+The mod includes a default shader pack. To install [VOLT](https://github.com/andrey231/VOLT) or another Pack API v1 implementation, place its ZIP or directory in `shaderpacks/`. Select the pack under **Options в†’ Shader Packs** and confirm with **Done**.
 
 | Control | Function |
 | --- | --- |

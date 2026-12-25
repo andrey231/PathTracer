@@ -61,7 +61,7 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     bundle = out / f"LuxelWave-{version}-MC{props['minecraft_version']}-VOLT.zip"
     with ZipFile(bundle, "w") as archive:
-        for folder, source in [("mods/", jar), ("shaderpacks/pathtracer/", volt), ("", docs)]:
+        for folder, source in [("mods/", jar), ("shaderpacks/", volt), ("", docs)]:
             shutil.copyfile(source, out / source.name)
             archive.writestr(ZipInfo(folder + source.name), source.read_bytes(), compress_type=ZIP_DEFLATED)
     files = [out / source.name for source in (jar, volt, docs, bundle)]
