@@ -95,6 +95,21 @@ bool isCrystalBeam(uvec2 info) {
 	return texId(info) != 0u && (info.y & (MATERIAL_PARTICLE | 15u)) == 1u;
 }
 
+bool hasSkinLayers(uvec2 info) {
+	return texId(info) != 0u && (info.y & (MATERIAL_PARTICLE | 4u)) == 4u;
+}
+
+vec4 skinAlbedo(uvec2 info, vec2 uv, vec4 color) {
+	uint count = info.x >> 30;
+	for (uint i = 0u; i < count; ++i) {
+		uint id = 1u + ((info.x >> (10u * i)) & 1023u);
+		vec4 layer = sampleAlbedo(id, uv, 0.0);
+		color.rgb = mix(color.rgb, layer.rgb, layer.a);
+		color.a = mix(color.a, 1.0, layer.a);
+	}
+	return color;
+}
+
 float candidateAlpha(rayQueryEXT rq, float shadowFootprint, out uvec2 info, out float lod) {
 	SectionEntry e = section(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
 	int geom = rayQueryGetIntersectionGeometryIndexEXT(rq, false);
@@ -113,7 +128,9 @@ float candidateAlpha(rayQueryEXT rq, float shadowFootprint, out uvec2 info, out 
 			positions.p[q * 4 + corners.y] - p, positions.p[q * 4 + corners.z] - p);
 	}
 	if (isCrystalBeam(info)) uv = fract(uv);
-	float a = sampleAlbedo(tex, uv, lod).a;
+	vec4 color = sampleAlbedo(tex, uv, lod);
+	if (hasSkinLayers(info)) return color.a == 1.0 ? 1.0 : skinAlbedo(info, uv, color).a;
+	float a = color.a;
 
 	return tex == 0u ? a : a * (float(info.x >> 24) / 255.0);
 }

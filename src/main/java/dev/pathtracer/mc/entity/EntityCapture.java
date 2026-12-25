@@ -68,9 +68,16 @@ public final class EntityCapture {
 			boolean emissiveIfFullbright, boolean bannerPattern, boolean crystalBeam, int emitterColor, SkinLayer skin) {}
 
 	private enum SkinLayer {
-		NONE, BASE, DECAL;
+		NONE, BASE, DECAL, PROFESSION, BADGE;
 
 		static SkinLayer of(String path) {
+			if (path.contains("/villager/") || path.contains("/zombie_villager/")) {
+				if (path.contains("/profession_level/")) return BADGE;
+				if (path.contains("/profession/")) return PROFESSION;
+				if (path.contains("/type/") || path.contains("/baby/")) return DECAL;
+				return BASE;
+			}
+
 			if (path.contains("/horse/horse_markings_") || path.endsWith("/enderman/enderman_eyes.png")) return DECAL;
 			if (path.contains("/horse/horse_") || path.endsWith("/enderman/enderman.png")) return BASE;
 			return NONE;
@@ -78,6 +85,44 @@ public final class EntityCapture {
 	}
 
 	private record SkinFace(float x, float y, float z, float x2, float y2, float z2, float u, float v) {}
+
+	private static final class SkinStack {
+		final int index;
+		final int[] textures = new int[4];
+
+		SkinStack(int index) {
+			this.index = index;
+		}
+
+		boolean add(Quads quads, SkinLayer layer, int texture, boolean hurt) {
+			int slot = layer.ordinal() - 1;
+			if (textures[slot] != 0) return false;
+
+			textures[slot] = texture;
+			if (index == quads.info.size()) return false;
+
+			int base = 0;
+			int overlays = 0;
+			int count = 0;
+
+			for (int id : textures) {
+				if (id == 0) continue;
+
+				if (base == 0) {
+					base = id;
+				} else {
+					overlays |= (id - 1) << (10 * count++);
+				}
+			}
+
+			int flags = quads.info.getInt(index + 1);
+			flags = (flags & ~(0xFFF << 8)) | (base << 8) | FLAG_SKIN_LAYER;
+			if (hurt) flags |= FLAG_HURT;
+			quads.info.set(index, overlays | (count << 30));
+			quads.info.set(index + 1, flags);
+			return true;
+		}
+	}
 
 	private record BannerFace(float x, float y, float z, float nx, float ny, float nz) {}
 
@@ -99,7 +144,7 @@ public final class EntityCapture {
 	private final Long2IntOpenHashMap textureIndex = new Long2IntOpenHashMap();
 	private final IdentityHashMap<Object, TypeInfo> types = new IdentityHashMap<>();
 	private final IdentityHashMap<Object, Capture> consumers = new IdentityHashMap<>();
-	private final HashMap<SkinFace, Integer> skinFaces = new HashMap<>();
+	private final HashMap<SkinFace, SkinStack> skinFaces = new HashMap<>();
 	private final HashMap<BannerFace, Integer> bannerLayers = new HashMap<>();
 	private boolean active;
 	private double camX, camY, camZ;
@@ -400,22 +445,8 @@ public final class EntityCapture {
 
 		private boolean mergeSkin(Quads q) {
 			SkinFace face = new SkinFace(vx[0], vy[0], vz[0], vx[2], vy[2], vz[2], vu[0], vv[0]);
-			boolean decal = info.skin == SkinLayer.DECAL;
-			int slot = q.info.size();
-			Integer previous = skinFaces.putIfAbsent(face, decal ? ~slot : slot);
-			if (previous == null || (previous < 0) == decal) return false;
-
-			skinFaces.remove(face);
-			int index = decal ? previous : ~previous;
-			int flags = q.info.getInt(index + 1);
-			int oldTexture = flags >>> 8 & 0xFFF;
-			int baseTexture = decal ? oldTexture : info.texIndex;
-			int layerTexture = decal ? info.texIndex : oldTexture;
-			flags = (flags & ~(0xFFF << 8)) | (baseTexture << 8) | FLAG_SKIN_LAYER;
-			if (hurt) flags |= FLAG_HURT;
-			q.info.set(index, 0xFF000000 | layerTexture);
-			q.info.set(index + 1, flags);
-			return true;
+			SkinStack stack = skinFaces.computeIfAbsent(face, key -> new SkinStack(q.info.size()));
+			return stack.add(q, info.skin, info.texIndex, hurt);
 		}
 
 		private void emitQuad() {

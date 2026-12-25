@@ -43,9 +43,8 @@ PtSurface readSurface(vec3 dir, Hit h, out vec3 ng, out uint materialKey, out bo
 		m.specularTex = textureLod(pt_textures[nonuniformEXT(base + 2u)], uv, 0.0);
 	}
 	m.tint = vec3((info.x >> 16) & 255u, (info.x >> 8) & 255u, info.x & 255u) / 255.0;
-	if (tex != 0u && (info.y & (MATERIAL_PARTICLE | 4u)) == 4u) {
-		vec4 decal = sampleAlbedo(info.x & 0xFFFu, uv, 0.0);
-		m.albedo.rgb = mix(m.albedo.rgb, decal.rgb, decal.a);
+	if (hasSkinLayers(info)) {
+		m.albedo = skinAlbedo(info, uv, m.albedo);
 		m.tint = vec3(1);
 	}
 	if (isCrystalBeam(info)) {
