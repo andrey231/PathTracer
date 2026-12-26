@@ -67,7 +67,7 @@ SurfacePixel traceScene(vec3 orig, vec3 dir, float angle) {
 				vec3 wave = waterRippleNormal(pos, ng, angle * h.t / max(abs(dot(ng, dir)), 0.12));
 				vec3 ray = refract(dir, wave, 1.0 / 1.333);
 				vec3 transmission;
-				vec3 bottom = submergedRadiance(pos - ng * 0.002, ray, angle, h.t, result.directDepth.rgb, transmission);
+				vec3 bottom = submergedRadiance(pos - ng * 0.002, ray, MASK_SCENE, angle, h.t, result.directDepth.rgb, transmission);
 				result.directDepth.rgb = mix(result.directDepth.rgb, bottom, clarity);
 				result.diffuse.rgb *= 1.0 - clarity * transmission;
 			}

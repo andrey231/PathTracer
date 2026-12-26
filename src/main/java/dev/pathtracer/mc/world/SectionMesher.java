@@ -17,6 +17,7 @@ import net.minecraft.client.renderer.chunk.RenderSectionRegion;
 import net.minecraft.client.resources.model.geometry.BakedQuad;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
+import net.minecraft.resources.Identifier;
 import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.ColorResolver;
 import net.minecraft.world.level.block.Block;
@@ -41,6 +42,8 @@ public final class SectionMesher {
 	private static final int WATER = 1 << 21;
 	private static final int TINTED_GLASS = 1 << 22;
 	private static final int STAINED_GLASS = 1 << 23;
+	private static final int GRASS_OVERLAY = 1 << 24;
+	private static final Identifier GRASS_SIDE_OVERLAY = Identifier.withDefaultNamespace("block/grass_block_side_overlay");
 	private static final int FLAME = 1 << 25;
 	private static final int NETHER_PORTAL = 1 << 31;
 	private static final int LAYERS = 3;
@@ -52,6 +55,8 @@ public final class SectionMesher {
 	private final FloatArrayList[] pos = new FloatArrayList[LAYERS];
 	private final FloatArrayList[] uv = new FloatArrayList[LAYERS];
 	private final IntArrayList[] info = new IntArrayList[LAYERS];
+	private final IntArrayList grassOverlayUvs = new IntArrayList();
+	private int firstGrassFace = -1;
 	private final IntArrayList lights = new IntArrayList();
 	private final FluidCapture[] fluidCapture = new FluidCapture[LAYERS];
 
@@ -92,6 +97,7 @@ public final class SectionMesher {
 			info[i].clear();
 		}
 		lights.clear();
+		grassOverlayUvs.clear();
 
 		BlockAndTintGetter level = new UnshadedRegion(region);
 		BlockPos min = SectionPos.of(sx, sy, sz).origin();
@@ -118,6 +124,7 @@ public final class SectionMesher {
 					case StainedGlassPaneBlock pane -> pane.getColor().getTextureDiffuseColor();
 					default -> -1;
 				};
+				firstGrassFace = block == Blocks.GRASS_BLOCK ? info[0].size() / 2 : -1;
 				blockRenderer.tesselateBlock(
 						(x, y, z, quad, instance) -> putQuad(x, y, z, quad, instance, emission, flags, glassColor),
 						SectionPos.sectionRelative(p.getX()), SectionPos.sectionRelative(p.getY()), SectionPos.sectionRelative(p.getZ()),
@@ -138,6 +145,7 @@ public final class SectionMesher {
 	private void putQuad(float x, float y, float z, BakedQuad quad, QuadInstance instance, int blockLight, int flags, int glassColor) {
 		int layer = (flags & GLASS) != 0 ? 2 : layerOf(quad.materialInfo().layer());
 		if ((flags & FLAME) != 0) layer = 1;
+		if (firstGrassFace >= 0 && layer == 1 && mergeGrassOverlay(x, y, z, quad, instance)) return;
 
 		FloatArrayList ps = pos[layer], us = uv[layer];
 		for (int v = 0; v < 4; v++) {
@@ -156,6 +164,45 @@ public final class SectionMesher {
 		info[layer].add((light & 15) | (layer << 4) | flags | (((sky + 2) / 4) << 26));
 	}
 
+	private boolean mergeGrassOverlay(float x, float y, float z, BakedQuad quad, QuadInstance instance) {
+		if (!GRASS_SIDE_OVERLAY.equals(quad.materialInfo().sprite().contents().name())) return false;
+
+		for (int face = firstGrassFace; face < info[0].size() / 2; face++) {
+			if ((info[0].getInt(face * 2 + 1) & GRASS_OVERLAY) != 0 || !matchesFace(face, x, y, z, quad)) continue;
+
+			int index = grassOverlayUvs.size() / 4;
+
+			for (int v = 0; v < 4; v++) {
+				long packed = quad.packedUV(v);
+				grassOverlayUvs.add(packUv(UVPair.unpackU(packed), UVPair.unpackV(packed)));
+			}
+
+			info[0].set(face * 2, (instance.getColor(0) & 0xFFFFFF) | ((index >>> 12) << 24));
+			info[0].set(face * 2 + 1, info[0].getInt(face * 2 + 1) | GRASS_OVERLAY | ((index & 0xFFF) << 8));
+			return true;
+		}
+
+		return false;
+	}
+
+	private boolean matchesFace(int face, float x, float y, float z, BakedQuad quad) {
+		for (int v = 0; v < 4; v++) {
+			Vector3fc p = quad.position(v);
+			int i = face * 12 + v * 3;
+			if (pos[0].getFloat(i) != p.x() + x || pos[0].getFloat(i + 1) != p.y() + y || pos[0].getFloat(i + 2) != p.z() + z) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	private static int packUv(float u, float v) {
+		int x = Math.round(Math.clamp(u, 0f, 1f) * 65535f);
+		int y = Math.round(Math.clamp(v, 0f, 1f) * 65535f);
+		return x | (y << 16);
+	}
+
 	private int vertexCount() {
 		return pos[0].size() + pos[1].size() + pos[2].size();
 	}
@@ -170,7 +217,7 @@ public final class SectionMesher {
 		int[] lightArr = lights.toIntArray();
 		if (total == 0) return new SectionMeshData(sx, sy, sz, 0, 0, 0, null, lightArr);
 
-		ByteBuffer buf = MemoryUtil.memAlloc(total * SectionMeshData.QUAD_BYTES);
+		ByteBuffer buf = MemoryUtil.memAlloc(total * SectionMeshData.QUAD_BYTES + grassOverlayUvs.size() * Integer.BYTES);
 		long base = MemoryUtil.memAddress(buf);
 		long posOff = base, uvOff = base + (long) total * SectionMeshData.POS_BYTES;
 		long infoOff = uvOff + (long) total * SectionMeshData.UV_BYTES;
@@ -179,13 +226,16 @@ public final class SectionMesher {
 			for (int k = 0, n = pos[i].size(); k < n; k++, posOff += 4) MemoryUtil.memPutFloat(posOff, p[k]);
 			float[] u = uv[i].elements();
 			for (int k = 0, n = uv[i].size(); k < n; k += 2, uvOff += 4) {
-				int x = Math.round(Math.clamp(u[k], 0f, 1f) * 65535f);
-				int y = Math.round(Math.clamp(u[k + 1], 0f, 1f) * 65535f);
-				MemoryUtil.memPutInt(uvOff, x | (y << 16));
+				MemoryUtil.memPutInt(uvOff, packUv(u[k], u[k + 1]));
 			}
 			int[] q = info[i].elements();
 			for (int k = 0, n = info[i].size(); k < n; k++, infoOff += 4) MemoryUtil.memPutInt(infoOff, q[k]);
 		}
+
+		for (int i = 0; i < grassOverlayUvs.size(); i++, infoOff += Integer.BYTES) {
+			MemoryUtil.memPutInt(infoOff, grassOverlayUvs.getInt(i));
+		}
+
 		return new SectionMeshData(sx, sy, sz, total, counts[0], counts[0] + counts[1], buf, lightArr);
 	}
 

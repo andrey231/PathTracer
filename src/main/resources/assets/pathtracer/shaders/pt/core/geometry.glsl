@@ -26,6 +26,7 @@ const bool ptToneMapping = bool(PT_TONE_MAPPING);
 #define MATERIAL_SUSPENDED_PARTICLE (1u << 30)
 #define MATERIAL_TINTED_GLASS (1u << 22)
 #define MATERIAL_STAINED_GLASS (1u << 23)
+#define TERRAIN_GRASS_OVERLAY (1u << 24)
 #define MATERIAL_NETHER_PORTAL (1u << 31)
 #define OVERLAY_EPS 0.02
 
@@ -68,6 +69,9 @@ vec2 hitUV(SectionEntry e, uint q, int prim, vec2 bary) {
 
 uint texId(uvec2 info) { return (info.y >> 8) & 0xFFFu; }
 int layerOf(uvec2 info) { return int((info.y >> 4) & 3u); }
+bool hasGrassOverlay(SectionEntry e, uvec2 info) {
+	return e.packedUV != 0u && (info.y & TERRAIN_GRASS_OVERLAY) != 0u;
+}
 
 float primaryPixelAngle = 0.0;
 float shadowPixelFootprint = 0.0;
@@ -118,9 +122,10 @@ float candidateAlpha(rayQueryEXT rq, float shadowFootprint, out uvec2 info, out 
 	int prim = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
 	uint q = quadIndex(e, geom, prim);
 	info = infoBuffer(e).q[q];
+	lod = 0.0;
+	if (hasGrassOverlay(e, info)) return 1.0;
 	vec2 uv = hitUV(e, q, prim, rayQueryGetIntersectionBarycentricsEXT(rq, false));
 	uint tex = texId(info);
-	lod = 0.0;
 	float footprint = max(shadowFootprint, primaryPixelAngle * rayQueryGetIntersectionTEXT(rq, false));
 	if (tex == 0u && footprint >= 0.025 && (info.y & MATERIAL_GLASS) == 0u) {
 		Positions positions = Positions(e.addr);

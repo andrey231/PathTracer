@@ -34,10 +34,10 @@ float waterInsideFresnel(float cosIncident) {
 	return 0.5 * (s * s + p * p);
 }
 
-vec3 submergedRadiance(vec3 origin, vec3 direction, float angle, float entry, vec3 fog, out vec3 transmission) {
+vec3 submergedRadiance(vec3 origin, vec3 direction, uint mask, float angle, float entry, vec3 fog, out vec3 transmission) {
 	Hit h, glass;
 	transmission = vec3(0);
-	if (!traceSceneGeometry(origin, direction, MASK_REFLECTION, h, glass) || (hitInfo(h).y & MATERIAL_WATER) != 0u
+	if (!traceSceneGeometry(origin, direction, mask, h, glass) || (hitInfo(h).y & MATERIAL_WATER) != 0u
 			|| h.t >= (entry > 0.0 ? 20.0 : pt.waterFog.w)) return fog;
 	vec3 normal;
 	uint material;
@@ -142,7 +142,7 @@ vec3 waterInterface(vec3 origin, vec3 direction, Hit water, float angle) {
 		vec3 rippled = reflect(direction, waterRippleNormal(point, normal, footprint));
 		vec3 reflectedDirection = dot(rippled, normal) > 0.001 ? rippled : reflect(direction, normal);
 		vec3 transmission;
-		vec3 reflected = submergedRadiance(point + normal * 0.002, reflectedDirection, angle, 0.0, fog, transmission);
+		vec3 reflected = submergedRadiance(point + normal * 0.002, reflectedDirection, MASK_REFLECTION, angle, 0.0, fog, transmission);
 		color = mix(color, reflected, fresnel);
 	}
 	return color;

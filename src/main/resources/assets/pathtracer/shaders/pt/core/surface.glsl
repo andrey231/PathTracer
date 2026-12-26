@@ -1,3 +1,11 @@
+vec2 grassOverlayUV(SectionEntry e, uvec2 info, ivec3 corners, vec2 bary) {
+	PackedUVs overlays = PackedUVs(e.addr + uint64_t(e.quadCount) * 72ul);
+	uint base = (texId(info) | ((info.x >> 24) << 12)) * 4u;
+	return unpackUnorm2x16(overlays.uv[base + corners.x]) * (1.0 - bary.x - bary.y)
+		+ unpackUnorm2x16(overlays.uv[base + corners.y]) * bary.x
+		+ unpackUnorm2x16(overlays.uv[base + corners.z]) * bary.y;
+}
+
 PtSurface readSurface(vec3 dir, Hit h, out vec3 ng, out uint materialKey, out bool dynamicSurface) {
 	SectionEntry e = section(h.entry);
 	uint q = quadIndex(e, h.geom, h.prim);
@@ -7,7 +15,8 @@ PtSurface readSurface(vec3 dir, Hit h, out vec3 ng, out uint materialKey, out bo
 	vec2 t0 = readUV(e, q * 4 + c.x), t1 = readUV(e, q * 4 + c.y), t2 = readUV(e, q * 4 + c.z);
 	vec2 uv = t0 * (1.0 - h.bary.x - h.bary.y) + t1 * h.bary.x + t2 * h.bary.y;
 	uvec2 info = infoBuffer(e).q[q];
-	uint tex = texId(info);
+	bool grassOverlay = hasGrassOverlay(e, info);
+	uint tex = grassOverlay ? 0u : texId(info);
 
 	vec3 e1 = p1 - p0, e2 = p2 - p0;
 	ng = normalize(cross(e1, e2));
@@ -28,7 +37,7 @@ PtSurface readSurface(vec3 dir, Hit h, out vec3 ng, out uint materialKey, out bo
 
 	PtMaterialInput m;
 	float lod = tex == 0u ? terrainLod(e, q, h.prim, dir, primaryPixelAngle * h.t, e1, e2) : 0.0;
-	if (isCrystalBeam(info)) uv = fract(uv);
+	if (tex != 0u && isCrystalBeam(info)) uv = fract(uv);
 	if (lod > 0.0 && (pt.resolution.w & FRAME_UPSCALING) != 0u) {
 		float scale = float(pt.resolution.y) / float(imageSize(pt_output).y);
 		lod = max(0.0, lod + max(log2(scale), -0.6));
@@ -43,11 +52,20 @@ PtSurface readSurface(vec3 dir, Hit h, out vec3 ng, out uint materialKey, out bo
 		m.specularTex = textureLod(pt_textures[nonuniformEXT(base + 2u)], uv, 0.0);
 	}
 	m.tint = vec3((info.x >> 16) & 255u, (info.x >> 8) & 255u, info.x & 255u) / 255.0;
-	if (hasSkinLayers(info)) {
+	if (grassOverlay) {
+		vec2 overlayUV = grassOverlayUV(e, info, c, h.bary);
+		vec4 overlay = sampleAlbedo(0u, overlayUV, lod);
+		m.albedo.rgb = mix(m.albedo.rgb, overlay.rgb * m.tint, overlay.a);
+		m.tint = vec3(1);
+		if (overlay.a > 0.5) {
+			m.normalTex = textureLod(pt_atlas_normal, overlayUV, 0.0);
+			m.specularTex = textureLod(pt_atlas_specular, overlayUV, 0.0);
+		}
+	} else if (hasSkinLayers(info)) {
 		m.albedo = skinAlbedo(info, uv, m.albedo);
 		m.tint = vec3(1);
 	}
-	if (isCrystalBeam(info)) {
+	if (tex != 0u && isCrystalBeam(info)) {
 		m.tint = vec3((h.prim & 1) == 0 ? h.bary.x + h.bary.y : h.bary.x);
 	}
 	if (tex != 0u && (info.y & (MATERIAL_PARTICLE | 2u)) == 2u) {
