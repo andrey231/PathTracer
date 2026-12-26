@@ -19,12 +19,12 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.CardinalLighting;
 import net.minecraft.world.level.ColorResolver;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.StainedGlassBlock;
 import net.minecraft.world.level.block.StainedGlassPaneBlock;
 import net.minecraft.world.level.block.TintedGlassBlock;
-import net.minecraft.world.level.block.TransparentBlock;
-import net.minecraft.world.level.block.RenderShape;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.lighting.LevelLightEngine;
@@ -76,6 +76,15 @@ public final class SectionMesher {
 		};
 	}
 
+	static int materialFlags(Block block) {
+		if (block == Blocks.NETHER_PORTAL) return NETHER_PORTAL;
+		if (block == Blocks.FIRE || block == Blocks.SOUL_FIRE) return FLAME;
+		if (block instanceof TintedGlassBlock) return GLASS | TINTED_GLASS;
+		if (block instanceof StainedGlassBlock || block instanceof StainedGlassPaneBlock) return GLASS | STAINED_GLASS;
+		if (block == Blocks.GLASS || block == Blocks.GLASS_PANE) return GLASS;
+		return 0;
+	}
+
 	public SectionMeshData mesh(int sx, int sy, int sz, RenderSectionRegion region) {
 		for (int i = 0; i < LAYERS; i++) {
 			pos[i].clear();
@@ -103,11 +112,7 @@ public final class SectionMesher {
 			}
 			if (state.getRenderShape() == RenderShape.MODEL) {
 				var block = state.getBlock();
-				final int flags = block == Blocks.NETHER_PORTAL ? NETHER_PORTAL
-						: block == Blocks.FIRE || block == Blocks.SOUL_FIRE ? FLAME
-						: block instanceof TintedGlassBlock ? GLASS | TINTED_GLASS
-						: block instanceof StainedGlassBlock || block instanceof StainedGlassPaneBlock ? GLASS | STAINED_GLASS
-						: block instanceof TransparentBlock || block == Blocks.GLASS_PANE ? GLASS : 0;
+				final int flags = materialFlags(block);
 				final int glassColor = switch (block) {
 					case StainedGlassBlock glass -> glass.getColor().getTextureDiffuseColor();
 					case StainedGlassPaneBlock pane -> pane.getColor().getTextureDiffuseColor();
