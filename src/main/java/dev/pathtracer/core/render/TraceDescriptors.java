@@ -141,6 +141,7 @@ final class TraceDescriptors implements AutoCloseable {
 			image(stack, writes, set, SPECULAR, frame.specularView, sampler);
 			write(writes, set, FRAME).pBufferInfo(VkDescriptorBufferInfo.calloc(1, stack).buffer(buffers[slot].handle).range(FrameUniforms.BYTES));
 			image(stack, writes, set, CLOUDS, frame.cloudView, sampler);
+			image(stack, writes, set, CAUSTICS, frame.causticsView, sampler);
 
 			int count = Math.min(textures.size(), TEXTURES.count);
 

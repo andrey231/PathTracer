@@ -36,7 +36,7 @@ void gatherDiffuse(ivec2 hp, ivec2 halfSize) {
 			CacheEntry candidate;
 			uint endpoint;
 			vec3 sampleValue = secondaryRadiance(pt.camPos.xyz + relative + ng * 0.002, wi,
-				diffuseHash((index + 271u * j) ^ diffuseHash(pt.frameIndex)), trainCache && j == 0u, true, true, candidate, hitDistance, endpoint);
+				diffuseHash((index + 271u * j) ^ diffuseHash(pt.frameIndex)), trainCache && j == 0u, candidate, hitDistance, endpoint);
 			if (reuse) addPath(paths, wi * abs(hitDistance), endpoint, sampleValue, 1u, 0u, pathSeed);
 			value += sampleValue;
 			if (j == 0u) update = candidate;

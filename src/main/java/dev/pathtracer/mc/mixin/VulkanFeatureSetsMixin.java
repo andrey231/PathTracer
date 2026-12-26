@@ -18,6 +18,9 @@ public class VulkanFeatureSetsMixin {
 	private static void pathtracer$addRayTracing(CallbackInfoReturnable<Set<FeatureSet>> cir) {
 		if (PathTracerClient.isBlockedByOtherMods()) return;
 		cir.getReturnValue().add(RtFeatures.RAY_TRACING);
+		cir.getReturnValue().add(RtFeatures.REFLEX);
+		if (!Boolean.getBoolean("luxelwave.disableOMM")) cir.getReturnValue().add(RtFeatures.OPACITY_MAPS);
+		cir.getReturnValue().add(RtFeatures.PIPELINE_BINARIES);
 		if (NgxRayReconstruction.requested()) cir.getReturnValue().add(RtFeatures.RAY_RECONSTRUCTION);
 	}
 }

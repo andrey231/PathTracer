@@ -11,31 +11,33 @@ import org.lwjgl.vulkan.VkCommandBuffer;
 
 final class EntityGeometry implements AutoCloseable {
 	private static final int[] MASKS = {
-			AccelManager.MASK_CASTERS, AccelManager.MASK_NON_CASTERS, AccelManager.MASK_SHADOW_ONLY
+			AccelManager.MASK_CASTERS, AccelManager.MASK_NON_CASTERS, AccelManager.MASK_FIRST_PERSON_PLAYER
 	};
 	private final EntityMotion motion = new EntityMotion();
+	private final EntityMotion playerMotion = new EntityMotion();
 	private final AccelManager accel;
 	private final DynamicBlas casters;
 	private final DynamicBlas overlays;
-	private final DynamicBlas playerShadow;
+	private final DynamicBlas playerModel;
 	private final DynamicBlas[] layers;
 
 	EntityGeometry(VkCtx ctx, FrameRing ring, AccelManager accel) {
 		this.accel = accel;
 		casters = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
 		overlays = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
-		playerShadow = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
-		layers = new DynamicBlas[]{casters, overlays, playerShadow};
+		playerModel = new DynamicBlas(ctx, ring, accel.indexBuffer(), AccelManager.MAX_QUADS);
+		layers = new DynamicBlas[]{casters, overlays, playerModel};
 	}
 
 	void prepareCapacity() {
 		casters.prepareCapacity(1024);
 		overlays.prepareCapacity(256);
-		playerShadow.prepareCapacity(256);
+		playerModel.prepareCapacity(256);
 	}
 
 	void upload(VkCommandBuffer cb, int slot, EntityCapture capture, boolean enabled, boolean reconstruction, int ax, int ay, int az) {
 		if (!enabled || !reconstruction || capture.casters.count() == 0) motion.clear();
+		if (!enabled || !reconstruction || capture.playerModel.count() == 0) playerMotion.clear();
 
 		if (!enabled) {
 			for (DynamicBlas layer : layers) {
@@ -47,7 +49,7 @@ final class EntityGeometry implements AutoCloseable {
 
 		uploadLayer(cb, slot, casters, capture.casters, capture, reconstruction ? motion : null, ax, ay, az);
 		uploadLayer(cb, slot, overlays, capture.nonCasters, capture, null, ax, ay, az);
-		uploadLayer(cb, slot, playerShadow, capture.playerShadow, capture, null, ax, ay, az);
+		uploadLayer(cb, slot, playerModel, capture.playerModel, capture, reconstruction ? playerMotion : null, ax, ay, az);
 	}
 
 	long buildTlas(VkCommandBuffer cb, int slot, int ax, int ay, int az) {
@@ -55,12 +57,12 @@ final class EntityGeometry implements AutoCloseable {
 	}
 
 	long memoryBytes() {
-		return casters.memoryBytes() + overlays.memoryBytes() + playerShadow.memoryBytes();
+		return casters.memoryBytes() + overlays.memoryBytes() + playerModel.memoryBytes();
 	}
 
 	void addCounts(JsonObject stats) {
 		stats.addProperty("entity_quads", casters.quadCount);
-		stats.addProperty("player_shadow_quads", playerShadow.quadCount);
+		stats.addProperty("player_shadow_quads", playerModel.quadCount);
 		stats.addProperty("overlay_quads", overlays.quadCount);
 	}
 
@@ -86,7 +88,7 @@ final class EntityGeometry implements AutoCloseable {
 		MemoryUtil.memFloatBuffer(p, n * 8).put(q.uv.elements(), 0, n * 8);
 		p += (long) n * 32;
 		MemoryUtil.memIntBuffer(p, n * 2).put(q.info.elements(), 0, n * 2);
-		if (motion != null) motion.upload(capture, n, p + (long) n * 8);
+		if (motion != null) motion.upload(capture, q, n, p + (long) n * 8);
 
 		blas.build(cb, slot, n);
 	}

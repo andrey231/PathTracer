@@ -41,7 +41,7 @@ public class LevelRendererMixin implements ChunkBorderPass.Access {
 	@Inject(method = "render", at = @At("TAIL"))
 	private void pathtracer$endCapture(CallbackInfo ci) {
 		EntityCapture capture = EntityCapture.get();
-		capture.capturePlayerShadow(entityRenderDispatcher, levelRenderState);
+		capture.captureFirstPersonPlayer(entityRenderDispatcher, levelRenderState);
 		capture.end();
 	}
 }

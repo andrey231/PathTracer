@@ -1,11 +1,14 @@
-uint entityMotion(Hit h) {
+vec3 previousEntityPosition(Hit h) {
 	SectionEntry e = section(h.entry);
 	uint base = quadIndex(e, h.geom, h.prim) * 4u;
 	ivec3 corners = triCorners(h.prim);
 	Positions previous = Positions(e.addr + uint64_t(e.quadCount) * 88ul);
-	vec3 position = previous.p[base + uint(corners.x)] * (1.0 - h.bary.x - h.bary.y)
+	return previous.p[base + uint(corners.x)] * (1.0 - h.bary.x - h.bary.y)
 			+ previous.p[base + uint(corners.y)] * h.bary.x + previous.p[base + uint(corners.z)] * h.bary.y;
-	vec4 projected = pt.previousProjection * vec4(position, 1.0);
+}
+
+uint entityMotion(Hit h) {
+	vec4 projected = pt.previousProjection * vec4(previousEntityPosition(h), 1.0);
 	if (projected.w <= 0.0) return 0u;
 	vec2 pixel = (projected.xy / projected.w * 0.5 + 0.5) * vec2(pt.resolution.xy);
 	vec2 delta = pixel - (vec2(gl_GlobalInvocationID.xy) + 0.5 + pt.jitter.xy);
@@ -57,7 +60,18 @@ SurfacePixel traceScene(vec3 orig, vec3 dir, float angle) {
 		result.diffuse = vec4(s.albedo * (1.0 - s.metallic) * s.ao * (1.0 - s.f0), dynamicSurface ? 0.0 : 1.0);
 		vec4 specular = vec4(s.f0, s.roughness);
 		bool water = (flags & MATERIAL_WATER) != 0u;
-		if (water) specular = vec4(vec3(0.02), 0.022);
+		if (water) {
+			specular = vec4(vec3(0.02), 0.022);
+			if (h.t < 96.0 && ng.y > 0.5) {
+				float clarity = 1.0 - smoothstep(36.0, 96.0, h.t);
+				vec3 wave = waterRippleNormal(pos, ng, angle * h.t / max(abs(dot(ng, dir)), 0.12));
+				vec3 ray = refract(dir, wave, 1.0 / 1.333);
+				vec3 transmission;
+				vec3 bottom = submergedRadiance(pos - ng * 0.002, ray, angle, h.t, result.directDepth.rgb, transmission);
+				result.directDepth.rgb = mix(result.directDepth.rgb, bottom, clarity);
+				result.diffuse.rgb *= 1.0 - clarity * transmission;
+			}
+		}
 		result.reflection = uvec4(floatBitsToUint(h.t), result.guides.x, (water ? result.guides.x | (1u << 24) : result.guides.y),
 			packUnorm4x8(specular));
 	} else {

@@ -1,4 +1,9 @@
 {
+  "pathtracer.reflex.off": "Выкл.",
+  "pathtracer.reflex.on": "Вкл.",
+  "pathtracer.reflex.boost": "Вкл. + Boost",
+  "pathtracer.reflex.tooltip": "Сокращает задержку очереди рендеринга. Boost может увеличить энергопотребление видеокарты.",
+  "pathtracer.reflex.unavailable": "Нужен драйвер Vulkan с поддержкой VK_NV_low_latency2.",
   "pathtracer.dlss.dlaa": "DLAA",
   "pathtracer.dlss.quality": "Качество",
   "pathtracer.dlss.balanced": "Баланс",

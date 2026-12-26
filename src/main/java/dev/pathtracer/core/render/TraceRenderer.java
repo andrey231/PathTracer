@@ -12,6 +12,7 @@ import org.lwjgl.system.MemoryUtil;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 
 import static dev.pathtracer.core.render.FrameUniformWriter.FOG_TILE;
 import static dev.pathtracer.core.render.LightingBuffers.RR_CACHE_UPDATES;
@@ -105,11 +106,11 @@ public final class TraceRenderer implements AutoCloseable {
 		return preciseOutput == null || output == null ? null : new PresentationWorld(output.view, preciseOutput.view, output.width, output.height);
 	}
 
-	public TraceRenderer(VkCtx ctx, FrameRing ring, byte[] lut, byte[] hdrTable) {
+	public TraceRenderer(VkCtx ctx, FrameRing ring, byte[] lut, byte[] hdrTable, Path cache) {
 		this.ctx = ctx;
 		this.ring = ring;
 		descriptors = new TraceDescriptors(ctx);
-		pipelines = new TracePipelines(ctx, ring, descriptors.pipelineLayout());
+		pipelines = new TracePipelines(ctx, ring, descriptors.pipelineLayout(), cache);
 
 		try {
 			profiler = new TraceProfiler(ctx);
@@ -164,7 +165,8 @@ public final class TraceRenderer implements AutoCloseable {
 
 	public boolean record(VkCommandBuffer cb, int slot, long tlas, long sectionTable, LightGrid lights, FrameParams f,
 			int anchorX, int anchorY, int anchorZ, LongList textureViews, FloatArrayList emitters) {
-		if (!pipelines.ready() || tlas == 0 || f.albedoView == 0 || f.normalView == 0 || f.specularView == 0 || f.cloudView == 0) return false;
+		if (!pipelines.ready() || tlas == 0 || f.albedoView == 0 || f.normalView == 0 || f.specularView == 0 || f.cloudView == 0
+				|| f.causticsView == 0) return false;
 		ensureOutput(cb, f.width, f.height);
 		uploadLut(cb);
 		if (preciseOutput == null || preciseOutput.width != f.width || preciseOutput.height != f.height) {

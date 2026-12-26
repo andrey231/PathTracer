@@ -15,7 +15,7 @@ final class EntityMotion {
 		float[] positions = new float[0];
 		double x, y, z;
 
-		void begin(EntityCapture capture, int count) {
+		void begin(EntityCapture capture, EntityCapture.Quads quads, int count) {
 			heads.clear();
 			x = capture.camX();
 			y = capture.camY();
@@ -27,7 +27,7 @@ final class EntityMotion {
 				positions = new float[capacity * POSITION_FLOATS];
 			}
 
-			System.arraycopy(capture.casters.pos.elements(), 0, positions, 0, count * POSITION_FLOATS);
+			System.arraycopy(quads.pos.elements(), 0, positions, 0, count * POSITION_FLOATS);
 		}
 	}
 
@@ -38,15 +38,15 @@ final class EntityMotion {
 		previous.heads.clear();
 	}
 
-	void upload(EntityCapture capture, int count, long address) {
-		current.begin(capture, count);
+	void upload(EntityCapture capture, EntityCapture.Quads quads, int count, long address) {
+		current.begin(capture, quads, count);
 		float dx = (float) (current.x - previous.x);
 		float dy = (float) (current.y - previous.y);
 		float dz = (float) (current.z - previous.z);
 		var output = MemoryUtil.memFloatBuffer(address, count * POSITION_FLOATS);
 
 		for (int quad = 0; quad < count; quad++) {
-			long key = faceKey(capture, quad);
+			long key = faceKey(capture, quads, quad);
 			int start = quad * POSITION_FLOATS;
 			int match = match(key, start, dx, dy, dz);
 
@@ -96,10 +96,10 @@ final class EntityMotion {
 		return best;
 	}
 
-	private static long faceKey(EntityCapture capture, int quad) {
-		int texture = (capture.casters.info.getInt(quad * 2 + 1) >>> 8) & 0xFFF;
+	private static long faceKey(EntityCapture capture, EntityCapture.Quads quads, int quad) {
+		int texture = (quads.info.getInt(quad * 2 + 1) >>> 8) & 0xFFF;
 		long view = texture == 0 ? 0 : capture.textureViews.getLong((texture - 1) * 3);
-		float[] uv = capture.casters.uv.elements();
+		float[] uv = quads.uv.elements();
 		int start = quad * 8;
 		long hash = view;
 

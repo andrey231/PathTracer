@@ -8,6 +8,7 @@ import com.mojang.renderpearl.backend.vulkan.VulkanCommandEncoder;
 import com.mojang.renderpearl.backend.vulkan.VulkanDevice;
 import com.mojang.renderpearl.frontend.FrontendGpuDevice;
 import dev.pathtracer.core.render.AccelManager;
+import dev.pathtracer.core.render.CutoutAtlas;
 import dev.pathtracer.core.render.DlssMode;
 import dev.pathtracer.mc.entity.EntityCapture;
 import dev.pathtracer.core.render.FrameParams;
@@ -73,7 +74,8 @@ public final class PathTracer {
 	private PbrLibrary pbr;
 
 	private final java.util.Map<net.minecraft.resources.Identifier, SpriteLoader.Preparations> pendingAtlases = new java.util.LinkedHashMap<>();
-	private CloudTexture clouds;
+	private EnvironmentTexture clouds;
+	private EnvironmentTexture caustics;
 	private dev.pathtracer.core.vk.GpuTimers timers;
 	private final FrameStatistics statistics = new FrameStatistics();
 	private final dev.pathtracer.core.CpuProfile.Section pTick = prof.section("world_tick"), pBlas = prof.section("blas_upload_record"),
@@ -132,9 +134,32 @@ public final class PathTracer {
 		if (!atlas.location().equals(TextureAtlas.LOCATION_BLOCKS)) return;
 		blockAtlas = atlas;
 		blockAtlasPrep = prep;
+		if (accel != null) prepareCutouts();
 		if (pbr != null) pbr.invalidateSingles();
 		if (clouds != null) clouds.invalidate();
+		if (caustics != null) caustics.invalidate();
 		world.invalidateAll();
+	}
+
+	private void prepareCutouts() {
+		if (blockAtlasPrep == null || !accel.supportsOpacityMaps()) return;
+		CutoutAtlas atlas = new CutoutAtlas();
+
+		for (var sprite : blockAtlasPrep.regions().values()) {
+			var contents = sprite.contents();
+			if (contents.isAnimated() || contents.width() != 16 || contents.height() != 16) continue;
+			if (!contents.transparency().hasTransparent() || contents.transparency().hasTranslucent()) continue;
+			boolean[] opaque = new boolean[256];
+
+			for (int pixel = 0; pixel < opaque.length; pixel++) {
+				opaque[pixel] = !contents.isTransparent(0, pixel % 16, pixel / 16);
+			}
+
+			atlas.add(Math.round(sprite.getU0() * 65535), Math.round(sprite.getV0() * 65535),
+					Math.round(sprite.getU1() * 65535), Math.round(sprite.getV1() * 65535), opaque);
+		}
+
+		accel.setCutouts(atlas);
 	}
 
 	public void onChunkLoad(ClientLevel level, LevelChunk chunk) {
@@ -153,6 +178,7 @@ public final class PathTracer {
 		renderer.close();
 		pbr.close();
 		clouds.close();
+		caustics.close();
 		timers.close();
 		entities.close();
 		lights.close();
@@ -175,6 +201,15 @@ public final class PathTracer {
 
 	public int vignetteTint() {
 		return vignetteTint;
+	}
+
+	public Reflex.Mode reflexMode() {
+		return config.reflex == null ? Reflex.Mode.OFF : config.reflex;
+	}
+
+	public void setReflexMode(Reflex.Mode mode) {
+		config.reflex = mode;
+		config.save();
 	}
 
 	public boolean hdrRequested() { return config.hdr; }
@@ -273,11 +308,13 @@ public final class PathTracer {
 			prof.begin(pAtlas);
 			pbr.update(cb);
 			clouds.update(cb);
+			caustics.update(cb);
 			prof.end(pAtlas);
 			timers.mark(cb, slot, 1);
 			prof.begin(pBlas);
 			int pendingBefore = accel.pendingCount();
 			accel.buildPending(cb, slot);
+			accel.updateCamera(cam.pos.x, cam.pos.y, cam.pos.z);
 			blasBuilt = Math.max(0, pendingBefore - accel.pendingCount());
 			prof.end(pBlas);
 			timers.mark(cb, slot, 2);
@@ -333,6 +370,7 @@ public final class PathTracer {
 			frame.specularView = blockMaps[1];
 			pbr.update(cb);
 			frame.cloudView = clouds.view();
+			frame.causticsView = caustics.view();
 			frameCapture.fillClouds(levelState, gameRenderer.gameRenderState().optionsRenderState, clouds, ax, az);
 			frame.hdr = HdrDisplay.active();
 			prof.begin(pTrace);
@@ -480,6 +518,7 @@ public final class PathTracer {
 			renderer.uploadLut(ring.cb());
 			pbr.update(ring.cb());
 			clouds.update(ring.cb());
+			caustics.update(ring.cb());
 		} finally {
 			VulkanCommandEncoder encoder = vulkanDevice.createCommandEncoder();
 			encoder.execute(ring.end());
@@ -521,11 +560,13 @@ public final class PathTracer {
 			ctx = new VkCtx(vk.vkDevice(), vk.graphicsQueue().vkQueue(), vk.graphicsQueue().queueFamilyIndex());
 			ring = new FrameRing(ctx);
 			accel = new AccelManager(ctx, ring, prof);
+			prepareCutouts();
 			lights = new LightGrid(ctx, ring);
-			renderer = new TraceRenderer(ctx, ring, prepared.lut(), prepared.hdrLut());
+			renderer = new TraceRenderer(ctx, ring, prepared.lut(), prepared.hdrLut(), ShaderPreparation.shaderCache());
 			pbr = new PbrLibrary(ctx, ring);
 			EntityCapture.get().setPbrResolver(pbr::lookup);
-			clouds = new CloudTexture(ctx, ring);
+			clouds = new EnvironmentTexture(ctx, ring, EnvironmentTexture.CLOUDS);
+			caustics = new EnvironmentTexture(ctx, ring, EnvironmentTexture.CAUSTICS);
 			timers = new dev.pathtracer.core.vk.GpuTimers(ctx, 5);
 			entities = new EntityGeometry(ctx, ring, accel);
 			pendingAtlases.forEach(pbr::onAtlasUploaded);
@@ -851,6 +892,9 @@ public final class PathTracer {
 		o.addProperty("state", state.name().toLowerCase(java.util.Locale.ROOT));
 		o.addProperty("enabled", config.enabled);
 		o.addProperty("active", isActive());
+		o.addProperty("reflex_requested", reflexMode().name());
+		o.addProperty("reflex_available", Reflex.available());
+		o.addProperty("reflex_active", Reflex.activeMode().name());
 		o.addProperty("hdr_requested", config.hdr);
 		o.addProperty("hdr_available", HdrDisplay.available());
 		o.addProperty("hdr_active", HdrDisplay.active());

@@ -14,7 +14,9 @@ const bool ptToneMapping = bool(PT_TONE_MAPPING);
 #define PT_ALPHA_CUTOFF 0.1
 #define MASK_TERRAIN 0x01
 #define MASK_SCENE 0x03
-#define MASK_SHADOW 0x0B
+#define MASK_PLAYER 0x08
+#define MASK_REFLECTION (MASK_SCENE | MASK_PLAYER)
+#define MASK_SHADOW MASK_REFLECTION
 #define MASK_OVERLAY 0x04
 #define MATERIAL_GLASS (1u << 20)
 #define MATERIAL_WATER (1u << 21)
@@ -137,9 +139,9 @@ float candidateAlpha(rayQueryEXT rq, float shadowFootprint, out uvec2 info, out 
 
 struct Hit { int entry; int geom; int prim; vec2 bary; float t; };
 
-bool traceSegment(vec3 o, vec3 d, bool skipGlass, float limit, uint flags, out Hit h) {
+bool traceSegment(vec3 o, vec3 d, bool skipGlass, float limit, uint flags, uint mask, out Hit h) {
 	rayQueryEXT rq;
-	rayQueryInitializeEXT(rq, pt_scene, flags, MASK_SCENE, o, 0.0, d, limit);
+	rayQueryInitializeEXT(rq, pt_scene, flags, mask, o, 0.0, d, limit);
 	while (rayQueryProceedEXT(rq)) {
 		if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
 			uvec2 info;
@@ -158,8 +160,8 @@ bool traceSegment(vec3 o, vec3 d, bool skipGlass, float limit, uint flags, out H
 	return true;
 }
 
-bool tracePrimary(vec3 o, vec3 d, bool skipGlass, out Hit h) {
-	return traceSegment(o, d, skipGlass, 8192.0, gl_RayFlagsNoneEXT, h);
+bool traceSegment(vec3 o, vec3 d, bool skipGlass, float limit, uint flags, out Hit h) {
+	return traceSegment(o, d, skipGlass, limit, flags, MASK_SCENE, h);
 }
 
 uvec2 hitInfo(Hit hit) {
@@ -167,12 +169,16 @@ uvec2 hitInfo(Hit hit) {
 	return infoBuffer(e).q[quadIndex(e, hit.geom, hit.prim)];
 }
 
-bool traceSceneGeometry(vec3 origin, vec3 direction, out Hit backdrop, out Hit glass) {
+bool traceSceneGeometry(vec3 origin, vec3 direction, uint mask, out Hit backdrop, out Hit glass) {
 	glass.t = 0.0;
-	if (!tracePrimary(origin, direction, false, backdrop)) return false;
+	if (!traceSegment(origin, direction, false, 8192.0, gl_RayFlagsNoneEXT, mask, backdrop)) return false;
 	if ((hitInfo(backdrop).y & MATERIAL_GLASS) == 0u) return true;
 	glass = backdrop;
-	return tracePrimary(origin, direction, true, backdrop);
+	return traceSegment(origin, direction, true, 8192.0, gl_RayFlagsNoneEXT, mask, backdrop);
+}
+
+bool traceSceneGeometry(vec3 origin, vec3 direction, out Hit backdrop, out Hit glass) {
+	return traceSceneGeometry(origin, direction, MASK_SCENE, backdrop, glass);
 }
 
 vec3 glassFilter(uvec2 info, float alpha, bool shadow) {

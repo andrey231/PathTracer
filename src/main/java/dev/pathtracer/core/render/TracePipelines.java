@@ -7,6 +7,7 @@ import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.*;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 
 import static dev.pathtracer.core.render.TraceLayout.RR_CACHE_MISSES;
 import static org.lwjgl.vulkan.VK13.*;
@@ -17,11 +18,13 @@ final class TracePipelines implements AutoCloseable {
 	private final VkCtx ctx;
 	private final FrameRing ring;
 	private final long layout;
+	private final PipelineBinaries binaries;
 	private long[] pipelines;
 	private long[] prepared;
 	private volatile int completedPasses;
 
-	TracePipelines(VkCtx ctx, FrameRing ring, long layout) {
+	TracePipelines(VkCtx ctx, FrameRing ring, long layout, Path cache) {
+		binaries = new PipelineBinaries(ctx.device, cache.resolve("pipelines"));
 		this.ctx = ctx;
 		this.ring = ring;
 		this.layout = layout;
@@ -72,16 +75,18 @@ final class TracePipelines implements AutoCloseable {
 		var info = VkComputePipelineCreateInfo.calloc(1, stack).sType$Default().layout(layout);
 		info.stage().sType$Default().stage(VK_SHADER_STAGE_COMPUTE_BIT).module(module)
 				.pName(stack.UTF8("main")).pSpecializationInfo(specialization);
-		var handle = stack.mallocLong(1);
+		long start = System.nanoTime();
+		int hits = 0;
 
 		for (int pass = 0; pass < PASS_COUNT; pass++) {
 			passValue.putInt(0, pass);
-			handle.put(0, VK_NULL_HANDLE);
-			int result = vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, info, null, handle);
-			replacement[pass] = handle.get(0);
-			Vk.check(result, "vkCreateComputePipelines");
+			if (binaries.create(info, replacement, pass)) hits++;
 			completedPasses = pass + 1;
 		}
+
+		if (hits < PASS_COUNT) binaries.trim();
+		System.getLogger("pathtracer").log(System.Logger.Level.INFO,
+				"Compute pipelines ready in " + (System.nanoTime() - start) / 1_000_000 + " ms, restored " + hits + "/" + PASS_COUNT);
 	}
 
 	void dispatch(VkCommandBuffer cb, int pass, int w, int h) {

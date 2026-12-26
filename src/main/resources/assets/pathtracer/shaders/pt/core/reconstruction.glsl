@@ -20,7 +20,7 @@ vec3 traceRrDiffuse(ivec2 pixel, SurfacePixel surface, vec3 direction, uint seed
 		float hitDistance;
 		vec3 origin = pt.camPos.xyz + direction * depth + geom * 0.002;
 		uint endpoint;
-		value = secondaryRadiance(origin, wi, seed, false, true, true, ignored, hitDistance, endpoint);
+		value = secondaryRadiance(origin, wi, seed, false, ignored, hitDistance, endpoint);
 		if (deferLighting) return vec3(0);
 		if (reuse) {
 			paths.segment = wi * abs(hitDistance);
@@ -74,6 +74,7 @@ void writeRayReconstruction(ivec2 pixel, SurfacePixel surface) {
 			return;
 		}
 	}
+	mirrorGuides.depth = 0.0;
 	float specDistance = 0.0;
 	if ((rrProfile & 16u) == 0u && (pt.resolution.w & FRAME_SPECULAR_GI) != 0u && reflective(surface.reflection, spec)) {
 		float overlay = float(surface.reflection.y >> 24) / 255.0;
@@ -81,18 +82,27 @@ void writeRayReconstruction(ivec2 pixel, SurfacePixel surface) {
 			vec3 reflectionNormal = unpackSnorm4x8(surface.reflection.z).xyz;
 			radiance *= 1.0 - (1.0 - overlay) * reflectionFresnel(spec.rgb, dot(reflectionNormal, -direction));
 		}
-		radiance += (1.0 - overlay) * traceSpecular(surface.reflection, spec, direction, seed,
+		radiance += (1.0 - overlay) * traceSpecular(surface.reflection, spec, direction, pixel, seed,
 			spec.a <= MIRROR_ROUGHNESS, specDistance);
+	}
+	bool reflectedView = mirrorGuides.depth > 0.0;
+	if (reflectedView) {
+		depth = mirrorGuides.depth;
+		normal = mirrorGuides.normal;
+		surface.diffuse.rgb = mirrorGuides.diffuse;
+		spec = mirrorGuides.specular;
+		specDistance = 0.0;
 	}
 	float viewDepth = depth > 0.0 ? depth : 8192.0;
 	vec4 centerRay = pt.invViewProj * vec4(0.0, 0.0, 0.5, 1.0);
 	vec3 cameraForward = normalize(centerRay.xyz / centerRay.w);
 	vec2 motion = vec2(0);
 	bool validHistory = (pt.resolution.w & FRAME_HISTORY_VALID) != 0u;
-	if (validHistory && depth > 0.0 && surface.diffuse.a == 0.0) {
+	if (validHistory && !reflectedView && depth > 0.0 && surface.diffuse.a == 0.0) {
 		motion = unpackHalf2x16(surface.guides.z);
 	} else if (validHistory) {
 		vec3 pos = direction * viewDepth + (depth > 0.0 ? pt.previousCamera.xyz : vec3(0));
+		if (reflectedView) pos += mirrorGuides.motionOffset;
 		vec4 previous = pt.previousProjection * vec4(pos, 1.0);
 		if (previous.w > 0.0) {
 			vec2 previousPixel = (previous.xy / previous.w * 0.5 + 0.5) * vec2(pt.resolution.xy);
@@ -125,7 +135,7 @@ void trainRrCache(uint index, ivec2 size) {
 			if (dot(ng, wi) > 0.0) {
 				float distance;
 				uint endpoint;
-				secondaryRadiance(origin, wi, seed, true, true, true, update, distance, endpoint);
+				secondaryRadiance(origin, wi, seed, true, update, distance, endpoint);
 			}
 		}
 	}

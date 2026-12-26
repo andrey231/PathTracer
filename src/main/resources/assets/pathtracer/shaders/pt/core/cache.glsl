@@ -90,7 +90,7 @@ void mergeLighting(CacheEntry update, uint slot) {
 		vec4 old = cache.entries[slot].radianceCount;
 		float count = min(old.a + 1.0, rrCacheEnabled() ? 256.0 : 8.0);
 		float weight = 1.0 / min(count, rrCacheEnabled() ? 96.0 : 32.0);
-		if (rrCacheEnabled() && slot < CACHE_BANK_SIZE) {
+		if (rrCacheEnabled()) {
 			vec3 delta = result.rgb - old.rgb;
 			float previous = uintBitsToFloat(cache.entries[slot].detail);
 			variance = (1.0 - weight) * (previous + weight * dot(delta, delta));

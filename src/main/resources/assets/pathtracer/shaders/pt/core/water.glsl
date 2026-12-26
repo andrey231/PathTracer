@@ -34,11 +34,11 @@ float waterInsideFresnel(float cosIncident) {
 	return 0.5 * (s * s + p * p);
 }
 
-vec3 underwaterReflection(vec3 origin, vec3 direction, float angle) {
+vec3 submergedRadiance(vec3 origin, vec3 direction, float angle, float entry, vec3 fog, out vec3 transmission) {
 	Hit h, glass;
-	vec3 fog = waterScatterColor();
-	if (!traceSceneGeometry(origin, direction, h, glass) || (hitInfo(h).y & MATERIAL_WATER) != 0u
-			|| h.t >= pt.waterFog.w) return fog;
+	transmission = vec3(0);
+	if (!traceSceneGeometry(origin, direction, MASK_REFLECTION, h, glass) || (hitInfo(h).y & MATERIAL_WATER) != 0u
+			|| h.t >= (entry > 0.0 ? 20.0 : pt.waterFog.w)) return fog;
 	vec3 normal;
 	uint material;
 	bool dynamicSurface;
@@ -46,13 +46,15 @@ vec3 underwaterReflection(vec3 origin, vec3 direction, float angle) {
 	PtSurface surface = readSurface(direction, h, normal, material, dynamicSurface);
 	primaryPixelAngle = 0.0;
 	vec3 pos = origin + direction * h.t;
-	shadowPixelFootprint = angle * h.t / sqrt(max(abs(dot(normal, direction)), 0.18));
+	shadowPixelFootprint = angle * (entry + h.t) / sqrt(max(abs(dot(normal, direction)), 0.18));
 	vec3 radiance = directLight(surface, normal, pos, direction, false, false, false, 0u, false)
 		+ entityLighting(surface, normal, pos, direction, false);
 	shadowPixelFootprint = 0.0;
 	radiance = underwaterSkyFloor(surface, normal, hitInfo(h).y, radiance);
 	if (glass.t > 0.0) radiance *= glassAlongRay(origin, direction, h.t);
-	return mix(fog, radiance, waterTransmission(h.t));
+	transmission = entry > 0.0 ? exp(-vec3(0.26, 0.135, 0.08) * h.t) * (1.0 - smoothstep(8.0, 20.0, h.t))
+		: waterTransmission(h.t);
+	return mix(fog, radiance, transmission);
 }
 
 vec3 particleLighting(uint flags) {
@@ -139,7 +141,8 @@ vec3 waterInterface(vec3 origin, vec3 direction, Hit water, float angle) {
 		float footprint = angle * water.t / max(abs(dot(normal, direction)), 0.12);
 		vec3 rippled = reflect(direction, waterRippleNormal(point, normal, footprint));
 		vec3 reflectedDirection = dot(rippled, normal) > 0.001 ? rippled : reflect(direction, normal);
-		vec3 reflected = underwaterReflection(point + normal * 0.002, reflectedDirection, angle);
+		vec3 transmission;
+		vec3 reflected = submergedRadiance(point + normal * 0.002, reflectedDirection, angle, 0.0, fog, transmission);
 		color = mix(color, reflected, fresnel);
 	}
 	return color;

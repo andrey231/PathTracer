@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 
+import static org.lwjgl.vulkan.EXTOpacityMicromap.*;
 import static org.lwjgl.vulkan.KHRAccelerationStructure.*;
 import static org.lwjgl.vulkan.KHRSynchronization2.*;
 import static org.lwjgl.vulkan.VK13.*;
@@ -26,9 +27,10 @@ public final class AccelManager implements AutoCloseable {
 
 	public static final int MAX_QUADS = 1 << 18;
 
-	public static final int MASK_TERRAIN = 0x01, MASK_CASTERS = 0x02, MASK_NON_CASTERS = 0x04, MASK_SHADOW_ONLY = 0x08;
+	public static final int MASK_TERRAIN = 0x01, MASK_CASTERS = 0x02, MASK_NON_CASTERS = 0x04, MASK_FIRST_PERSON_PLAYER = 0x08;
 	public static final int SECTION_ENTRY_BYTES = 24;
 
+	private static final int OMM_RANGE = Math.max(0, Integer.getInteger("luxelwave.ommRange", 32));
 	private static final double BLAS_BUDGET_MS = 2.0;
 	private static final int BLAS_MAX_PER_FRAME = 96;
 	private static final int COMPACTION_BACKLOG_LIMIT = 1024;
@@ -46,6 +48,55 @@ public final class AccelManager implements AutoCloseable {
 	private final VkCtx ctx;
 	private final FrameRing ring;
 	private final Buf indexBuffer;
+	private OpacityMaps opacity;
+	private CutoutAtlas pendingAtlas;
+	private int cameraX, cameraY, cameraZ;
+
+	public boolean supportsOpacityMaps() {
+		return OpacityMaps.supported(ctx);
+	}
+
+	public void setCutouts(CutoutAtlas atlas) {
+		pendingAtlas = atlas;
+	}
+
+	public void updateCamera(double x, double y, double z) {
+		if (opacity == null || OMM_RANGE == 0) return;
+		int cx = (int) Math.floor(x / 8) * 8 + 4;
+		int cy = (int) Math.floor(y / 8) * 8 + 4;
+		int cz = (int) Math.floor(z / 8) * 8 + 4;
+		if (cameraX == cx && cameraY == cy && cameraZ == cz) return;
+
+		for (SectionGpu section : live) {
+			if (section.opacityCount == 0) continue;
+			if (section.nearCamera(cameraX, cameraY, cameraZ) != section.nearCamera(cx, cy, cz)) {
+				markDirty(section.liveIndex);
+			}
+		}
+
+		cameraX = cx;
+		cameraY = cy;
+		cameraZ = cz;
+		version++;
+	}
+
+	private void refreshOpacity(VkCommandBuffer cb) {
+		if (pendingAtlas == null) return;
+		ring.retire(opacity);
+		opacity = null;
+		CutoutAtlas atlas = pendingAtlas;
+		pendingAtlas = null;
+		if (atlas.triangles.isEmpty()) return;
+		OpacityMaps next = new OpacityMaps(ctx, ring, atlas);
+
+		try {
+			next.build(cb);
+			opacity = next;
+		} catch (RuntimeException failure) {
+			ring.retire(next);
+			System.getLogger("pathtracer").log(System.Logger.Level.WARNING, "OMM unavailable, using shader alpha tests", failure);
+		}
+	}
 	private final Buf[] sectionStaging = new Buf[FrameRing.SLOTS];
 	private final Buf[] sectionScratch = new Buf[FrameRing.SLOTS];
 
@@ -61,6 +112,8 @@ public final class AccelManager implements AutoCloseable {
 		Buf blasBuffer;
 		long blas;
 		long blasAddress;
+		long opacityAddress;
+		int opacityCount;
 		long compactedBytesSaved;
 		int liveIndex = -1;
 
@@ -74,6 +127,13 @@ public final class AccelManager implements AutoCloseable {
 			this.translucentBase = mesh.translucentBase;
 			this.data = data;
 			this.surfaceRevision = surfaceRevision;
+		}
+
+		boolean nearCamera(int x, int y, int z) {
+			double dx = sx * 16 + 8 - x;
+			double dy = sy * 16 + 8 - y;
+			double dz = sz * 16 + 8 - z;
+			return OMM_RANGE == 0 || dx * dx + dy * dy + dz * dz <= (double) OMM_RANGE * OMM_RANGE;
 		}
 	}
 
@@ -234,6 +294,7 @@ public final class AccelManager implements AutoCloseable {
 	}
 
 	public void buildPending(VkCommandBuffer cb, int slot) {
+		refreshOpacity(cb);
 		if (COMPACT) {
 			profile.begin(compaction);
 			compactSections(cb, slot);
@@ -274,6 +335,16 @@ public final class AccelManager implements AutoCloseable {
 		List<SectionGpu> batch = new ArrayList<>(meshes.size());
 		if (!meshes.isEmpty()) {
 			profile.begin(upload);
+			if (opacity != null) {
+				long bytes = 0;
+
+				for (SectionMeshData mesh : meshes) {
+					bytes += (long) (mesh.translucentBase - mesh.cutoutBase) * 8;
+				}
+
+				opacity.begin(slot, bytes);
+			}
+
 
 			Buf staging = sectionStaging[slot];
 			if (staging == null || staging.size < totalBytes) {
@@ -294,6 +365,7 @@ public final class AccelManager implements AutoCloseable {
 						vkCmdCopyBuffer(cb, staging.handle, data.handle, region);
 						offset += bytes;
 						SectionGpu s = new SectionGpu(keys[i], mesh, data, ++surfaceRevision);
+						if (opacity != null) opacity.index(slot, mesh, s);
 						retire(sections.put(keys[i], s));
 						batch.add(s);
 					}
@@ -336,12 +408,13 @@ public final class AccelManager implements AutoCloseable {
 							.indexType(VK_INDEX_TYPE_UINT32);
 					geo.geometry().triangles().vertexData().deviceAddress(s.data.address + (long) base[k] * SectionMeshData.POS_BYTES);
 					geo.geometry().triangles().indexData().deviceAddress(indexBuffer.address);
+					if (k == 1 && s.opacityCount > 0) opacity.attach(stack, geo.geometry().triangles(), s);
 					ranges.get(i * 3 + k).primitiveCount(quads * 2);
 					prims[k] = quads * 2;
 				}
 				VkAccelerationStructureBuildGeometryInfoKHR info = infos.get(i).sType$Default()
 						.type(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
-						.flags(SECTION_BUILD_FLAGS)
+						.flags(s.opacityCount > 0 ? SECTION_BUILD_FLAGS | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DISABLE_OPACITY_MICROMAPS_BIT_EXT : SECTION_BUILD_FLAGS)
 						.mode(VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR)
 						.geometryCount(3)
 						.pGeometries(VkAccelerationStructureGeometryKHR.create(geoms.address(i * 3), 3));
@@ -550,7 +623,7 @@ public final class AccelManager implements AutoCloseable {
 		}
 	}
 
-	private static void writeSection(long inst, long table, int i, SectionGpu s, int anchorX, int anchorY, int anchorZ) {
+	private void writeSection(long inst, long table, int i, SectionGpu s, int anchorX, int anchorY, int anchorZ) {
 		long e = table + (long) i * SECTION_ENTRY_BYTES;
 		MemoryUtil.memPutLong(e, s.data.address);
 		MemoryUtil.memPutInt(e + 8, s.quadCount);
@@ -572,7 +645,13 @@ public final class AccelManager implements AutoCloseable {
 		MemoryUtil.memPutFloat(o + 40, 1);
 		MemoryUtil.memPutFloat(o + 44, s.sz * 16 - anchorZ);
 		MemoryUtil.memPutInt(o + 48, (i & 0xFFFFFF) | (MASK_TERRAIN << 24));
-		MemoryUtil.memPutInt(o + 52, VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR << 24);
+		int flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+
+		if (s.opacityCount > 0 && !s.nearCamera(cameraX, cameraY, cameraZ)) {
+			flags |= VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_EXT;
+		}
+
+		MemoryUtil.memPutInt(o + 52, flags << 24);
 		MemoryUtil.memPutLong(o + 56, s.blasAddress);
 	}
 
@@ -630,6 +709,7 @@ public final class AccelManager implements AutoCloseable {
 			if (scratch[s] != null) scratch[s].close();
 		}
 		if (pendingIndexStaging != null) pendingIndexStaging.close();
+		if (opacity != null) opacity.close();
 		indexBuffer.close();
 	}
 }

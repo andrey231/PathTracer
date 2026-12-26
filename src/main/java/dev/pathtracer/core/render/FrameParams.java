@@ -59,6 +59,7 @@ public final class FrameParams {
 	public long albedoView, normalView, specularView;
 
 	public long cloudView;
+	public long causticsView;
 	public float cloudOffsetX, cloudOffsetZ;
 	public double cloudBottomY;
 	public int cloudMode;

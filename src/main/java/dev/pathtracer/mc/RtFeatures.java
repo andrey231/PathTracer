@@ -7,6 +7,8 @@ import com.mojang.renderpearl.backend.vulkan.init.VulkanPNextStruct;
 import dev.pathtracer.core.RtRequirements;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.vulkan.VkPhysicalDeviceAccelerationStructureFeaturesKHR;
+import org.lwjgl.vulkan.VkPhysicalDeviceOpacityMicromapFeaturesEXT;
+import org.lwjgl.vulkan.VkPhysicalDevicePipelineBinaryFeaturesKHR;
 import org.lwjgl.vulkan.VkPhysicalDeviceProperties;
 import org.lwjgl.vulkan.VkPhysicalDeviceRayQueryFeaturesKHR;
 
@@ -27,6 +29,19 @@ public final class RtFeatures {
 
 	private static final VulkanPNextStruct AS_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceAccelerationStructureFeaturesKHR.class);
 	private static final VulkanPNextStruct RQ_FEATURES = new VulkanPNextStruct(VkPhysicalDeviceRayQueryFeaturesKHR.class);
+
+	public static final FeatureSet PIPELINE_BINARIES = new FeatureSet("LuxelWave: pipeline binaries",
+			Set.of("VK_KHR_pipeline_binary", "VK_KHR_maintenance5"),
+			Set.of(new VulkanFeature(new VulkanPNextStruct(VkPhysicalDevicePipelineBinaryFeaturesKHR.class), "pipelineBinaries")),
+			device -> true);
+
+	public static final FeatureSet OPACITY_MAPS = new FeatureSet("LuxelWave: opacity micromaps",
+			Set.of("VK_EXT_opacity_micromap", "VK_KHR_acceleration_structure", "VK_KHR_deferred_host_operations"),
+			Set.of(new VulkanFeature(new VulkanPNextStruct(VkPhysicalDeviceOpacityMicromapFeaturesEXT.class), "micromap")),
+			device -> true);
+
+	public static final FeatureSet REFLEX = new FeatureSet("LuxelWave: NVIDIA Reflex Low Latency",
+			Set.of("VK_NV_low_latency2", "VK_KHR_present_id"), Set.of(), device -> true);
 
 	public static final FeatureSet RAY_RECONSTRUCTION = new FeatureSet("LuxelWave: NGX Ray Reconstruction",
 			Set.of("VK_NVX_binary_import", "VK_NVX_image_view_handle", "VK_KHR_buffer_device_address", "VK_KHR_push_descriptor"),

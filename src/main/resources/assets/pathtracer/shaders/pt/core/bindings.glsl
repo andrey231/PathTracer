@@ -4,6 +4,7 @@ layout(set = 0, binding = 2) uniform sampler2D pt_atlas_albedo;
 layout(set = 0, binding = 3) uniform sampler2D pt_atlas_normal;
 layout(set = 0, binding = 4) uniform sampler2D pt_atlas_specular;
 layout(set = 0, binding = 6) uniform sampler2D pt_clouds;
+layout(set = 0, binding = 19) uniform sampler2D pt_caustics;
 layout(set = 0, binding = 7) uniform sampler2D pt_textures[];
 
 layout(set = 0, binding = 8) uniform sampler3D pt_aces_lut;

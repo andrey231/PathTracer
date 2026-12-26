@@ -26,7 +26,7 @@ final class FrameCapture {
 		this.frame = frame;
 	}
 
-	void fillClouds(LevelRenderState levelState, OptionsRenderState options, CloudTexture clouds, int ax, int az) {
+	void fillClouds(LevelRenderState levelState, OptionsRenderState options, EnvironmentTexture clouds, int ax, int az) {
 		var status = options.cloudStatus;
 		boolean visible = status != CloudStatus.OFF && ((levelState.cloudColor >>> 24) & 0xFF) > 0
 				&& levelState.skyRenderState.skybox == DimensionType.Skybox.OVERWORLD;

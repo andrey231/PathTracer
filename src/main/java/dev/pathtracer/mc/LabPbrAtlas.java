@@ -33,7 +33,7 @@ public final class LabPbrAtlas implements AutoCloseable {
 	private static final int NEUTRAL_S = 0xFF_00_0A_00;
 	private static final CompletableFuture<Void> READY = CompletableFuture.completedFuture(null);
 
-	private record SpriteRect(Identifier name, int x, int y, int w, int h) {}
+	private record SpriteRect(Identifier name, int x, int y, int w, int h, int border) {}
 
 	private final VkCtx ctx;
 	private final FrameRing ring;
@@ -51,8 +51,12 @@ public final class LabPbrAtlas implements AutoCloseable {
 
 	public void schedule(int width, int height, Iterable<TextureAtlasSprite> sprites) {
 		List<SpriteRect> list = new ArrayList<>();
-		for (TextureAtlasSprite s : sprites) {
-			list.add(new SpriteRect(s.contents().name(), s.getX(), s.getY(), s.contents().width(), s.contents().height()));
+		for (TextureAtlasSprite sprite : sprites) {
+			int x = Math.round(sprite.getU0() * width);
+			int y = Math.round(sprite.getV0() * height);
+			int border = x > sprite.getX() && y > sprite.getY() ? 1 : 0;
+			var contents = sprite.contents();
+			list.add(new SpriteRect(contents.name(), x, y, contents.width(), contents.height(), border));
 		}
 		pendingSprites = list;
 		preparation = null;
@@ -153,14 +157,14 @@ public final class LabPbrAtlas implements AutoCloseable {
 			int iw = img.getWidth();
 
 			int ih = Math.min(img.getHeight(), iw * s.h / Math.max(s.w, 1));
-			for (int y = 0; y < s.h; y++) {
+			for (int y = -s.border; y < s.h + s.border; y++) {
 				int ty = s.y + y;
 				if (ty >= atlasH) break;
-				int sy = y * ih / s.h;
-				for (int x = 0; x < s.w; x++) {
+				int sy = Math.clamp(y, 0, s.h - 1) * ih / s.h;
+				for (int x = -s.border; x < s.w + s.border; x++) {
 					int tx = s.x + x;
 					if (tx >= atlasW) break;
-					int sx = x * iw / s.w;
+					int sx = Math.clamp(x, 0, s.w - 1) * iw / s.w;
 					dst[ty * atlasW + tx] = px[sy * iw + sx];
 				}
 			}

@@ -34,6 +34,7 @@ public final class Config {
 	public boolean worldGiCache = true;
 	public boolean sampleGiLights = true;
 	public boolean hdr;
+	public Reflex.Mode reflex = Reflex.Mode.OFF;
 
 	public String pack = "builtin";
 

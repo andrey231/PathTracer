@@ -132,11 +132,11 @@ public final class EntityCapture {
 	public final Quads casters = new Quads();
 
 	public final Quads nonCasters = new Quads();
-	public final Quads playerShadow = new Quads();
+	public final Quads playerModel = new Quads();
 
 	public final FloatArrayList emitters = new FloatArrayList();
-	private final SubmitNodeStorage shadowSubmits = new SubmitNodeStorage();
-	private final PoseStack shadowPose = new PoseStack();
+	private final SubmitNodeStorage playerSubmits = new SubmitNodeStorage();
+	private final PoseStack playerPose = new PoseStack();
 
 	public final LongArrayList textureViews = new LongArrayList();
 
@@ -276,7 +276,7 @@ public final class EntityCapture {
 	public void begin(double camX, double camY, double camZ) {
 		casters.clear();
 		nonCasters.clear();
-		playerShadow.clear();
+		playerModel.clear();
 		emitters.clear();
 		textureViews.clear();
 		textureIndex.clear();
@@ -292,7 +292,7 @@ public final class EntityCapture {
 		active = true;
 	}
 
-	public void capturePlayerShadow(EntityRenderDispatcher dispatcher, LevelRenderState level) {
+	public void captureFirstPersonPlayer(EntityRenderDispatcher dispatcher, LevelRenderState level) {
 		var camera = level.cameraRenderState;
 		var avatar = level.playerRenderState.avatarRenderState;
 		var client = Minecraft.getInstance();
@@ -300,21 +300,21 @@ public final class EntityCapture {
 		if (!active || !camera.isFirstPerson || avatar == null || avatar.isInvisible || player == null
 				|| client.getCameraEntity() != player || player.isSpectator() || player.isSleeping()) return;
 
-		shadowPose.setIdentity();
-		dispatcher.submit(avatar, camera, avatar.x - camX, avatar.y - camY, avatar.z - camZ, shadowPose, shadowSubmits);
-		shadowSubmits.drainPhases(phase -> phase.sortInto((node, ordered) -> {
-			if (node instanceof ModelFeatureRenderer.Submit<?> model) captureShadowModel(model);
+		playerPose.setIdentity();
+		dispatcher.submit(avatar, camera, avatar.x - camX, avatar.y - camY, avatar.z - camZ, playerPose, playerSubmits);
+		playerSubmits.drainPhases(phase -> phase.sortInto((node, ordered) -> {
+			if (node instanceof ModelFeatureRenderer.Submit<?> model) capturePlayerModel(model);
 		}));
 	}
 
-	private <S> void captureShadowModel(ModelFeatureRenderer.Submit<S> submit) {
+	private <S> void capturePlayerModel(ModelFeatureRenderer.Submit<S> submit) {
 		TypeInfo type = classify(null, submit.renderType());
 		if (!type.capture) return;
-		Capture capture = new Capture(new TypeInfo(true, playerShadow, type.texIndex, false, false, false, false, 0, SkinLayer.NONE));
+		Capture capture = new Capture(new TypeInfo(true, playerModel, type.texIndex, false, false, false, false, 0, SkinLayer.NONE));
 		VertexConsumer vertices = submit.uvMapping() == null ? capture : submit.uvMapping().wrap(capture);
-		shadowPose.last().set(submit.pose());
+		playerPose.last().set(submit.pose());
 		submit.model().setupAnim(submit.state());
-		submit.model().renderToBuffer(shadowPose, vertices, submit.lightCoords(), submit.overlayCoords(), submit.tintedColor());
+		submit.model().renderToBuffer(playerPose, vertices, submit.lightCoords(), submit.overlayCoords(), submit.tintedColor());
 		capture.flushPartial();
 	}
 

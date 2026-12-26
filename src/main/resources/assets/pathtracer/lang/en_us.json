@@ -1,4 +1,9 @@
 {
+  "pathtracer.reflex.off": "Off",
+  "pathtracer.reflex.on": "On",
+  "pathtracer.reflex.boost": "On + Boost",
+  "pathtracer.reflex.tooltip": "Reduces render queue latency. Boost can increase GPU power use.",
+  "pathtracer.reflex.unavailable": "Requires a Vulkan driver with VK_NV_low_latency2 support.",
   "pathtracer.dlss.dlaa": "DLAA",
   "pathtracer.dlss.quality": "Quality",
   "pathtracer.dlss.balanced": "Balanced",

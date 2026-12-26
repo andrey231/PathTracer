@@ -14,6 +14,8 @@ import dev.pathtracer.core.render.HdrPresenter;
 import dev.pathtracer.core.vk.VkCtx;
 import dev.pathtracer.mc.HdrDisplay;
 import dev.pathtracer.mc.PathTracer;
+import dev.pathtracer.mc.PathTracerClient;
+import dev.pathtracer.mc.Reflex;
 import org.lwjgl.system.MemoryStack;
 import static org.lwjgl.sdl.SDLProperties.SDL_GetFloatProperty;
 import static org.lwjgl.sdl.SDLVideo.SDL_GetWindowProperties;
@@ -46,6 +48,8 @@ public class VulkanGpuSurfaceMixin {
 	@Unique private boolean pathtracer$hdr;
 	@Unique private HdrPresenter pathtracer$presenter;
 	@Unique private int pathtracer$windowProperties;
+	@Unique private Reflex.Mode pathtracer$reflexRequest = Reflex.Mode.OFF;
+	@Unique private Reflex pathtracer$reflex;
 
 	@Inject(method = "<init>", at = @At("RETURN"))
 	private void pathtracer$trackWindow(VulkanDevice device, long windowHandle, CallbackInfo ci) {
@@ -100,6 +104,33 @@ public class VulkanGpuSurfaceMixin {
 			target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkCreateSwapchainKHR(Lorg/lwjgl/vulkan/VkDevice;Lorg/lwjgl/vulkan/VkSwapchainCreateInfoKHR;Lorg/lwjgl/vulkan/VkAllocationCallbacks;Ljava/nio/LongBuffer;)I"))
 	private int pathtracer$fallback(VkDevice vkDevice, VkSwapchainCreateInfoKHR info, VkAllocationCallbacks allocator, LongBuffer swapchain,
 									Operation<Integer> original) {
+		pathtracer$reflexRequest = PathTracer.get().reflexMode();
+		Reflex.Mode mode = vkDevice.getCapabilities().VK_NV_low_latency2 ? pathtracer$reflexRequest : Reflex.Mode.OFF;
+		if (mode != Reflex.Mode.OFF) {
+			long previous = info.pNext();
+			try (MemoryStack stack = MemoryStack.stackPush()) {
+				var latency = VkSwapchainLatencyCreateInfoNV.calloc(stack).sType$Default().latencyModeEnable(true).pNext(previous);
+				info.pNext(latency.address());
+				int result = pathtracer$createSwapchain(vkDevice, info, allocator, swapchain, original);
+				if (result == VK_SUCCESS) {
+					pathtracer$reflex = new Reflex(vkDevice, swapchain.get(0), mode);
+					return result;
+				}
+				if (result == VK_ERROR_DEVICE_LOST) return result;
+				PathTracerClient.LOGGER.warn("Retrying swapchain creation without NVIDIA Reflex: {}", result);
+			} finally {
+				info.pNext(previous);
+			}
+		}
+
+		int result = pathtracer$createSwapchain(vkDevice, info, allocator, swapchain, original);
+		if (result == VK_SUCCESS) pathtracer$reflex = new Reflex(vkDevice, swapchain.get(0), Reflex.Mode.OFF);
+		return result;
+	}
+
+	@Unique
+	private int pathtracer$createSwapchain(VkDevice vkDevice, VkSwapchainCreateInfoKHR info, VkAllocationCallbacks allocator,
+			LongBuffer swapchain, Operation<Integer> original) {
 		int result = original.call(vkDevice, info, allocator, swapchain);
 		if (result < 0 && result != VK_ERROR_DEVICE_LOST && pathtracer$hdr) {
 			pathtracer$supported = pathtracer$hdr = false;
@@ -116,7 +147,26 @@ public class VulkanGpuSurfaceMixin {
 
 	@Inject(method = "isSuboptimal", at = @At("HEAD"), cancellable = true)
 	private void pathtracer$refreshMode(CallbackInfoReturnable<Boolean> cir) {
+		if (pathtracer$reflexRequest != PathTracer.get().reflexMode()) cir.setReturnValue(true);
 		if (pathtracer$requested != PathTracer.get().hdrRequested()) cir.setReturnValue(true);
+	}
+
+	@WrapOperation(method = "present", at = @At(value = "INVOKE",
+			target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkQueuePresentKHR(Lorg/lwjgl/vulkan/VkQueue;Lorg/lwjgl/vulkan/VkPresentInfoKHR;)I"))
+	private int pathtracer$queuePresent(VkQueue queue, VkPresentInfoKHR info, Operation<Integer> original) {
+		pathtracer$reflex.beforePresent();
+		int result = original.call(queue, info);
+		pathtracer$reflex.afterPresent();
+		return result;
+	}
+
+	@Inject(method = "destroySwapchain", at = @At(value = "INVOKE",
+			target = "Lorg/lwjgl/vulkan/KHRSwapchain;vkDestroySwapchainKHR(Lorg/lwjgl/vulkan/VkDevice;JLorg/lwjgl/vulkan/VkAllocationCallbacks;)V"))
+	private void pathtracer$releaseReflex(CallbackInfo ci) {
+		if (pathtracer$reflex != null) {
+			pathtracer$reflex.close();
+			pathtracer$reflex = null;
+		}
 	}
 
 	@WrapOperation(method = "blitFromTexture", at = @At(value = "INVOKE",

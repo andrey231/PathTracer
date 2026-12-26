@@ -5,6 +5,7 @@ import dev.pathtracer.core.render.NgxRayReconstruction;
 import dev.pathtracer.mc.Config.Denoiser;
 import dev.pathtracer.mc.HdrDisplay;
 import dev.pathtracer.mc.PathTracer;
+import dev.pathtracer.mc.Reflex;
 import net.minecraft.client.Options;
 import net.minecraft.client.gui.components.CycleButton;
 import net.minecraft.client.gui.components.Tooltip;
@@ -43,6 +44,16 @@ public abstract class VideoSettingsScreenMixin extends OptionsSubScreen {
 				.withValues(nvidiaAvailable ? Denoiser.values() : new Denoiser[]{Denoiser.OFF, Denoiser.BUILTIN})
 				.create(Component.translatable("pathtracer.denoiser"), (button, value) -> tracer.setDenoiser(value));
 		list.addSmall(toggle, denoiser);
+
+		var reflex = CycleButton.builder(value -> Component.translatable(
+						"pathtracer.reflex." + value.name().toLowerCase(java.util.Locale.ROOT)), tracer.reflexMode())
+				.withValues(Reflex.Mode.values())
+				.create(Component.literal("NVIDIA Reflex"), (button, value) -> tracer.setReflexMode(value));
+		reflex.active = Reflex.available();
+		reflex.setTooltip(Tooltip.create(Component.translatable(Reflex.available()
+				? "pathtracer.reflex.tooltip" : "pathtracer.reflex.unavailable")));
+		list.addBig(reflex);
+
 		list.addSmall(pathtracer$toggle("diffuse_gi", tracer.diffuseGiEnabled(), tracer::setDiffuseGi),
 				pathtracer$toggle("reflections", tracer.specularGiEnabled(), tracer::setSpecularGi));
 		var rays = CycleButton.builder(value -> Component.literal(value.toString()), tracer.diffuseRays())
